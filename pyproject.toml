@@ -11,6 +11,9 @@ product = "MC Studio Ultra"
 company = "ianoidk68-cyber"
 copyright = "2027 MC Studio Ultra"
 
+[tool.flet.app]
+path = "src"
+
 [tool.flet.android]
 permissions = [
     "android.permission.INTERNET",
