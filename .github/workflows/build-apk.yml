@@ -11,21 +11,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - uses: actions/setup-java@v4
+          python-version: "3.12"
+      - uses: actions/setup-java@v5
         with:
           distribution: "temurin"
-          java-version: "17"
+          java-version: "21"
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.27.4"
           channel: "stable"
       - name: Instalar Flet
-        run: pip install --upgrade "flet[all]>=0.27.6"
-      - name: Compilar APK
+        run: python -m pip install --upgrade "flet>=1.0.0" "flet-cli>=1.0.0"
+      - name: Limpiar cachés de Python
         run: |
-          [ -f "src/main.py" ] && cp src/main.py main.py
-          flet build apk --yes --verbose
+          find . -type d -name __pycache__ -prune -exec rm -rf {} +
+          find . -type f -name '*.pyc' -delete
+      - name: Compilar APK
+        run: flet build apk --module-name main --yes --verbose
       - name: Subir APK
         uses: actions/upload-artifact@v4
         with:
