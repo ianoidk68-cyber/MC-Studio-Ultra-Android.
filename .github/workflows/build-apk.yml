@@ -18,10 +18,10 @@ jobs:
           java-version: "17"
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.27.4"
+          flutter-version: "3.50.4"
           channel: "stable"
       - name: Instalar Flet
-        run: pip install --upgrade "flet[all]>=0.27.6"
+        run: pip install "flet[all]==1.2.3"
       - name: Compilar APK
         run: |
           [ -f "src/main.py" ] && cp src/main.py main.py

@@ -2,8 +2,8 @@
 name = "mc-studio-ultra"
 version = "1.0.0"
 description = "MC Studio Ultra — CurseForge Mod & Addon Manager for Android"
-requires-python = ">=3.9"
-dependencies = ["flet>=0.25.0"]
+requires-python = ">=3.10"
+dependencies = ["flet==1.2.3"]
 
 [tool.flet]
 org = "com.ianoidk68.mcstudioultra"
