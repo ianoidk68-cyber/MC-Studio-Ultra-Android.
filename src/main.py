@@ -1,5 +1,9 @@
-import os, re, json, time, shutil, zipfile, datetime, threading, urllib.request, urllib.parse
+import os, re, sys, json, time, shutil, zipfile, datetime, traceback, threading, urllib.request, urllib.parse
 import flet as ft
+
+# Compatibilidad universal entre Flet 0.25 y Flet 0.80+
+if not hasattr(ft, "ElevatedButton") and hasattr(ft, "Button"):
+    ft.ElevatedButton = ft.Button
 
 SYS_LANG = "en" if str(os.environ.get("LANG", "es")).lower().startswith("en") else "es"
 
@@ -29,11 +33,40 @@ if not os.path.isdir(GAME) and os.path.isdir("/storage/emulated/0/games/com.moja
 
 DIS = os.path.join(BASE, "Desactivados")
 WBKP = os.path.join(BASE, "Respaldo_Mundos")
+LOG_FILE = os.path.join(BASE, "diagnostic_log.txt")
+BOOT_ERRORS = []
+
+def log_event(msg, is_err=False):
+    ts = datetime.datetime.now().strftime("%H:%M:%S")
+    line = f"[{ts}] {'❌ ERROR' if is_err else 'ℹ️ INFO'}: {msg}"
+    if is_err:
+        BOOT_ERRORS.append(line)
+    try:
+        os.makedirs(BASE, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as fp:
+            fp.write(line + "\n")
+    except Exception:
+        pass
+
 for d in [BASE, DIS + "/resource_packs", DIS + "/behavior_packs", WBKP]:
     try:
         os.makedirs(d, exist_ok=True)
-    except Exception:
-        pass
+    except Exception as ex:
+        log_event(f"No se pudo crear {d}: {ex}", is_err=True)
+
+def run_startup_audit():
+    log_event(f"Python {sys.version.split()[0]} | Flet {getattr(ft, '__version__', 'unknown')}")
+    if not os.path.isdir(GAME):
+        log_event(f"Ruta com.mojang no accesible directamente ({GAME}). Usa el botón '🎮 Abrir en MC' en Android 11+.", is_err=True)
+    else:
+        log_event(f"Ruta com.mojang detectada: {GAME}")
+    try:
+        os.makedirs(PUBLIC_DL, exist_ok=True)
+        log_event(f"Carpeta pública Download accesible: {PUBLIC_DL}")
+    except Exception as ex:
+        log_event(f"Sin acceso directo a Download público: {ex}", is_err=True)
+
+run_startup_audit()
 
 CF_API = "".join(["https://", "api.", "curseforge", ".com/v1"])
 CF_CDN = "".join(["https://", "edge.", "forgecdn", ".net/files"])
@@ -46,16 +79,16 @@ def load_cf_vault():
             data = json.loads(open(vp, "r", encoding="utf-8").read())
             if isinstance(data, dict) and isinstance(data.get("keys"), list):
                 vault = data
-        except Exception:
-            pass
+        except Exception as ex:
+            log_event(f"Error leyendo bóveda de keys: {ex}", is_err=True)
     return vault
 
 def save_cf_vault(vault):
     vp = os.path.join(BASE, "cf_keys_vault.json")
     try:
         open(vp, "w", encoding="utf-8").write(json.dumps(vault, ensure_ascii=False, indent=2))
-    except Exception:
-        pass
+    except Exception as ex:
+        log_event(f"Error guardando bóveda de keys: {ex}", is_err=True)
 
 def get_cf_key():
     v = load_cf_vault()
@@ -113,7 +146,7 @@ def install_pack_to_folders(archive_path):
     if installed == 0:
         raise Exception("No se encontró manifest.json dentro del paquete.")
     return installed
-def main(page: ft.Page):
+def run_app_ui(page: ft.Page):
     page.title = "MC Studio Ultra — Android"
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = "#050508"
@@ -135,6 +168,7 @@ def main(page: ft.Page):
 
     def open_with_minecraft(file_path):
         if not os.path.isfile(file_path):
+            log_event(f"Archivo no encontrado al abrir en MC: {file_path}", is_err=True)
             notify("Archivo no encontrado", "#ef4444")
             return
         target_p = file_path
@@ -143,12 +177,13 @@ def main(page: ft.Page):
             pub_copy = os.path.join(PUBLIC_DL, os.path.basename(file_path))
             shutil.copy2(file_path, pub_copy)
             target_p = pub_copy
-        except Exception:
-            pass
+        except Exception as ex:
+            log_event(f"No se pudo copiar a Download público: {ex}", is_err=True)
         try:
             page.launch_url(f"file://{target_p}")
             notify("🎮 Abriendo paquete con Minecraft...", "#38bdf8")
-        except Exception:
+        except Exception as ex:
+            log_event(f"Error launch_url con Minecraft: {ex}", is_err=True)
             notify(f"Guardado en Download/MC_Studio_Ultra: {os.path.basename(target_p)}", "#f59e0b")
 
     def on_file_picked(e: ft.FilePickerResultEvent):
@@ -166,7 +201,8 @@ def main(page: ft.Page):
                 refresh_my_mods()
                 refresh_dl_tab()
                 notify(f"✅ Instalado en carpetas ({cnt} pack/s)", "#10b981")
-            except Exception:
+            except Exception as ex:
+                log_event(f"Instalación auto falló ({ex}), abriendo con Minecraft...", is_err=True)
                 dl_recent.insert(0, {"title": os.path.basename(dst_copy), "path": dst_copy, "status": "🎮 Listo para abrir en MC"})
                 refresh_dl_tab()
                 open_with_minecraft(dst_copy)
@@ -210,6 +246,7 @@ def main(page: ft.Page):
                     refresh_dl_tab()
                     notify(f"✅ Instalado: {mod_item['title']}", "#10b981")
             except Exception as ex:
+                log_event(f"Error descarga {mod_item['title']}: {ex}", is_err=True)
                 if dl_pending:
                     dl_pending.pop(0)
                 dl_recent.insert(0, {"title": mod_item["title"], "path": "", "status": f"❌ Error: {str(ex)[:30]}"})
@@ -247,12 +284,13 @@ def main(page: ft.Page):
                             ]),
                             ft.Text(item["desc"][:110], size=12, color="#94a3b8"),
                             ft.Row([
-                                ft.ElevatedButton(tr("auto_inst"), bgcolor="#10b981", color="#000000", expand=True, on_click=lambda e, it=item: start_download(it, False)),
-                                ft.ElevatedButton(tr("open_mc"), bgcolor="#3b82f6", color="#ffffff", expand=True, on_click=lambda e, it=item: start_download(it, True))
+                                ft.Button(tr("auto_inst"), bgcolor="#10b981", color="#000000", expand=True, on_click=lambda e, it=item: start_download(it, False)),
+                                ft.Button(tr("open_mc"), bgcolor="#3b82f6", color="#ffffff", expand=True, on_click=lambda e, it=item: start_download(it, True))
                             ], spacing=8)
                         ], spacing=8)
                     ))
             except Exception as ex:
+                log_event(f"Error búsqueda CurseForge: {ex}", is_err=True)
                 cards.append(ft.Text(f"Error CurseForge: {ex}", color="#ef4444"))
             store_list.controls.clear()
             store_list.controls.extend(cards)
@@ -321,37 +359,46 @@ def main(page: ft.Page):
         for it in dl_recent[:20]:
             fp = it.get("path", "")
             btns = [
-                ft.ElevatedButton("⚡ Auto", bgcolor="#10b981", color="#000000", on_click=lambda e, p=fp: (install_pack_to_folders(p), refresh_my_mods(), notify("Instalado", "#10b981"))),
-                ft.ElevatedButton("🎮 Abrir MC", bgcolor="#3b82f6", color="#ffffff", on_click=lambda e, p=fp: open_with_minecraft(p))
+                ft.Button("⚡ Auto", bgcolor="#10b981", color="#000000", on_click=lambda e, p=fp: (install_pack_to_folders(p), refresh_my_mods(), notify("Instalado", "#10b981"))),
+                ft.Button("🎮 Abrir MC", bgcolor="#3b82f6", color="#ffffff", on_click=lambda e, p=fp: open_with_minecraft(p))
             ] if (fp and os.path.isfile(fp)) else []
             dl_list.controls.append(ft.Container(bgcolor="#11111a", border_radius=12, padding=10, content=ft.Column([ft.Text(it["title"], size=13, weight=ft.FontWeight.BOLD, color="#ffffff"), ft.Text(it["status"], size=11, color="#34d399"), ft.Row(btns, spacing=8) if btns else ft.Container()], spacing=6)))
         page.update()
 
     def apply_chunks(ch):
-        opt = os.path.join(GAME, "minecraftpe", "options.txt")
-        os.makedirs(os.path.dirname(opt), exist_ok=True)
-        lines = open(opt, "r", errors="ignore").readlines() if os.path.isfile(opt) else []
-        out = [f"gfx_viewdistance:{ch*16}\n" if l.startswith("gfx_viewdistance:") else l for l in lines]
-        if not any(l.startswith("gfx_viewdistance:") for l in out):
-            out.append(f"gfx_viewdistance:{ch*16}\n")
-        open(opt, "w").writelines(out)
-        notify(f"🔭 Renderizado desbloqueado a {ch} chunks", "#38bdf8")
+        try:
+            opt = os.path.join(GAME, "minecraftpe", "options.txt")
+            os.makedirs(os.path.dirname(opt), exist_ok=True)
+            lines = open(opt, "r", errors="ignore").readlines() if os.path.isfile(opt) else []
+            out = [f"gfx_viewdistance:{ch*16}\n" if l.startswith("gfx_viewdistance:") else l for l in lines]
+            if not any(l.startswith("gfx_viewdistance:") for l in out):
+                out.append(f"gfx_viewdistance:{ch*16}\n")
+            open(opt, "w").writelines(out)
+            notify(f"🔭 Renderizado desbloqueado a {ch} chunks", "#38bdf8")
+        except Exception as ex:
+            log_event(f"Error editando chunks: {ex}", is_err=True)
+            notify("Sin permiso en Android/data (requiere acceso)", "#ef4444")
 
     def boost_fps(_=None):
-        opt = os.path.join(GAME, "minecraftpe", "options.txt")
-        os.makedirs(os.path.dirname(opt), exist_ok=True)
-        lines = open(opt, "r", errors="ignore").readlines() if os.path.isfile(opt) else []
-        tw = {"gfx_viewdistance:": "gfx_viewdistance:128\n", "gfx_particleviewdistance:": "gfx_particleviewdistance:32\n", "gfx_vsync:": "gfx_vsync:0\n"}
-        out = [next((v for k, v in tw.items() if l.startswith(k)), l) for l in lines]
-        for k, v in tw.items():
-            if not any(l.startswith(k) for l in out):
-                out.append(v)
-        open(opt, "w").writelines(out)
-        notify("🚀 options.txt optimizado a 60 FPS", "#06b6d4")
+        try:
+            opt = os.path.join(GAME, "minecraftpe", "options.txt")
+            os.makedirs(os.path.dirname(opt), exist_ok=True)
+            lines = open(opt, "r", errors="ignore").readlines() if os.path.isfile(opt) else []
+            tw = {"gfx_viewdistance:": "gfx_viewdistance:128\n", "gfx_particleviewdistance:": "gfx_particleviewdistance:32\n", "gfx_vsync:": "gfx_vsync:0\n"}
+            out = [next((v for k, v in tw.items() if l.startswith(k)), l) for l in lines]
+            for k, v in tw.items():
+                if not any(l.startswith(k) for l in out):
+                    out.append(v)
+            open(opt, "w").writelines(out)
+            notify("🚀 options.txt optimizado a 60 FPS", "#06b6d4")
+        except Exception as ex:
+            log_event(f"Error boost FPS: {ex}", is_err=True)
+            notify("Sin permiso en Android/data", "#ef4444")
 
     def backup_worlds(_=None):
         wdir = os.path.join(GAME, "minecraftWorlds")
         if not os.path.isdir(wdir):
+            log_event("minecraftWorlds no accesible", is_err=True)
             notify("No se encontraron mundos", "#f59e0b")
             return
         shutil.make_archive(os.path.join(WBKP, f"Mundos_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}"), "zip", wdir)
@@ -381,16 +428,58 @@ def main(page: ft.Page):
         shutil.rmtree(tmp, ignore_errors=True)
         open_with_minecraft(final_mc)
 
+    # --- VISOR DE DIAGNOSTICO Y LOGS COPIABLE ---
+    def open_logs_dialog(_=None):
+        try:
+            full_log = open(LOG_FILE, "r", encoding="utf-8").read() if os.path.isfile(LOG_FILE) else "Sin registros aún."
+        except Exception as ex:
+            full_log = f"Error leyendo log: {ex}"
+        summary_err = "\n".join(BOOT_ERRORS) if BOOT_ERRORS else "✅ 0 errores críticos al iniciar."
+        log_box = ft.TextField(value=f"=== RESUMEN DE ERRORES ({len(BOOT_ERRORS)}) ===\n{summary_err}\n\n=== REGISTRO COMPLETO ===\n{full_log}", multiline=True, read_only=True, min_lines=10, max_lines=14, text_size=11, bgcolor="#0a0a12", border_color="#38bdf8")
+
+        def copy_logs(e):
+            if hasattr(page, "set_clipboard"):
+                page.set_clipboard(log_box.value)
+            notify("📋 Log completo copiado al portapapeles", "#38bdf8")
+
+        def clear_logs(e):
+            BOOT_ERRORS.clear()
+            try:
+                open(LOG_FILE, "w").write("")
+            except Exception:
+                pass
+            log_box.value = "✅ Registro limpiado."
+            page.update()
+
+        dlg_log = ft.AlertDialog(
+            modal=True,
+            bgcolor="#11111a",
+            title=ft.Text(f"🐛 Diagnóstico y Logs ({len(BOOT_ERRORS)} avisos)", color="#38bdf8", weight=ft.FontWeight.BOLD, size=15),
+            content=ft.Container(width=340, content=log_box),
+            actions=[
+                ft.Button("📋 Copiar Log", bgcolor="#38bdf8", color="#000000", on_click=copy_logs),
+                ft.TextButton("🧹 Limpiar", on_click=clear_logs),
+                ft.TextButton("Cerrar", on_click=lambda e: page.close(dlg_log) if hasattr(page, "close") else setattr(dlg_log, "open", False) or page.update())
+            ]
+        )
+        if hasattr(page, "open"):
+            page.open(dlg_log)
+        else:
+            page.dialog = dlg_log
+            dlg_log.open = True
+            page.update()
+
     tools_view = ft.Column(spacing=10, scroll=ft.ScrollMode.ADAPTIVE, expand=True, controls=[
         ft.Container(bgcolor="#0f0f17", border_radius=16, padding=14, content=ft.Column([
             ft.Text("🔭 Desbloquear Chunks en Android", size=14, weight=ft.FontWeight.BOLD, color="#38bdf8"),
-            ft.Row([ft.ElevatedButton(f"{c} Chunks", bgcolor="#06b6d4", color="#000000", on_click=lambda e, ch=c: apply_chunks(ch)) for c in (12, 16, 24, 32)], wrap=True, spacing=6)
+            ft.Row([ft.Button(f"{c} Chunks", bgcolor="#06b6d4", color="#000000", on_click=lambda e, ch=c: apply_chunks(ch)) for c in (12, 16, 24, 32)], wrap=True, spacing=6)
         ])),
         ft.Container(bgcolor="#0f0f17", border_radius=16, padding=14, content=ft.Column([
-            ft.Text("⚡ Rendimiento y Respaldos", size=14, weight=ft.FontWeight.BOLD, color="#f97316"),
-            ft.ElevatedButton("🚀 Boost 60 FPS (options.txt)", bgcolor="#06b6d4", color="#000000", width=340, on_click=boost_fps),
-            ft.ElevatedButton("💾 Respaldar Todos los Mundos", bgcolor="#2563eb", color="#ffffff", width=340, on_click=backup_worlds),
-            ft.ElevatedButton("📤 Exportar Pack .mcaddon", bgcolor="#10b981", color="#000000", width=340, on_click=export_share_pack),
+            ft.Text("⚡ Rendimiento y Diagnóstico", size=14, weight=ft.FontWeight.BOLD, color="#f97316"),
+            ft.Button("🚀 Boost 60 FPS (options.txt)", bgcolor="#06b6d4", color="#000000", width=340, on_click=boost_fps),
+            ft.Button("💾 Respaldar Todos los Mundos", bgcolor="#2563eb", color="#ffffff", width=340, on_click=backup_worlds),
+            ft.Button("📤 Exportar Pack .mcaddon", bgcolor="#10b981", color="#000000", width=340, on_click=export_share_pack),
+            ft.Button(f"🐛 Ver y Copiar Logs ({len(BOOT_ERRORS)} errores)", bgcolor="#ef4444" if BOOT_ERRORS else "#334155", color="#ffffff", width=340, on_click=open_logs_dialog),
         ], spacing=8))
     ])
 
@@ -422,7 +511,7 @@ def main(page: ft.Page):
             content=ft.Column([ft.Text(tr("tut_sub"), size=12, color="#e2e8f0"), key_in], tight=True, spacing=10),
             actions=[
                 ft.TextButton("🌐 CurseForge Console", on_click=lambda e: page.launch_url("https://curseforge.com")),
-                ft.ElevatedButton(tr("tut_btn"), bgcolor="#10b981", color="#000000", on_click=save_k)
+                ft.Button(tr("tut_btn"), bgcolor="#10b981", color="#000000", on_click=save_k)
             ]
         )
         if hasattr(page, "open"):
@@ -433,8 +522,8 @@ def main(page: ft.Page):
             page.update()
 
     tab0_view = ft.Column([ft.Row([search_box, ft.IconButton(ft.Icons.SEARCH, icon_color="#f97316", on_click=search_cf)]), store_list], expand=True)
-    tab1_view = ft.Column([ft.Row([ft.ElevatedButton("📂 Abrir archivo (.mcpack / .mcaddon)", bgcolor="#10b981", color="#000000", expand=True, on_click=pick_local_mod), ft.IconButton(ft.Icons.REFRESH, icon_color="#38bdf8", on_click=refresh_my_mods)]), mods_list], expand=True)
-    tab2_view = ft.Column([ft.ElevatedButton("📂 Importar .mcpack / .mcaddon", bgcolor="#3b82f6", color="#ffffff", width=400, on_click=pick_local_mod), dl_list], expand=True)
+    tab1_view = ft.Column([ft.Row([ft.Button("📂 Abrir archivo (.mcpack / .mcaddon)", bgcolor="#10b981", color="#000000", expand=True, on_click=pick_local_mod), ft.IconButton(ft.Icons.REFRESH, icon_color="#38bdf8", on_click=refresh_my_mods)]), mods_list], expand=True)
+    tab2_view = ft.Column([ft.Button("📂 Importar .mcpack / .mcaddon", bgcolor="#3b82f6", color="#ffffff", width=400, on_click=pick_local_mod), dl_list], expand=True)
     switcher = ft.AnimatedSwitcher(content=tab0_view, transition=ft.AnimatedSwitcherTransition.SCALE, duration=260, reverse_duration=200, expand=True)
 
     def on_nav_change(e):
@@ -454,7 +543,10 @@ def main(page: ft.Page):
     page.appbar = ft.AppBar(
         title=ft.Text("⚡ MC STUDIO ULTRA", color="#f97316", weight=ft.FontWeight.BOLD, size=18),
         bgcolor="#0f0f17",
-        actions=[ft.IconButton(ft.Icons.VPN_KEY, icon_color="#f97316", on_click=open_tutorial_dialog)]
+        actions=[
+            ft.IconButton(ft.Icons.BUG_REPORT, icon_color="#ef4444" if BOOT_ERRORS else "#38bdf8", tooltip="Logs", on_click=open_logs_dialog),
+            ft.IconButton(ft.Icons.VPN_KEY, icon_color="#f97316", tooltip="CF Key", on_click=open_tutorial_dialog)
+        ]
     )
     page.navigation_bar = ft.NavigationBar(
         bgcolor="#0f0f17",
@@ -473,6 +565,21 @@ def main(page: ft.Page):
         open_tutorial_dialog()
     else:
         search_cf()
+
+def main(page: ft.Page):
+    try:
+        run_app_ui(page)
+    except Exception:
+        tb = traceback.format_exc()
+        log_event(f"CRASH EN ARRANQUE:\n{tb}", is_err=True)
+        page.bgcolor = "#12070a"
+        err_field = ft.TextField(value=tb, multiline=True, read_only=True, min_lines=12, text_size=11)
+        page.add(
+            ft.Text("⚠️ ERROR DETECTADO AL INICIAR", color="#ef4444", size=18, weight=ft.FontWeight.BOLD),
+            err_field,
+            ft.Button("📋 Copiar Error Completo", bgcolor="#ef4444", color="#ffffff", on_click=lambda e: page.set_clipboard(tb) if hasattr(page, "set_clipboard") else None)
+        )
+        page.update()
 
 if hasattr(ft, "run"):
     ft.run(main)
