@@ -1,4 +1,16 @@
-import os, re, sys, json, time, shutil, zipfile, datetime, traceback, threading, urllib.request, urllib.parse
+import datetime
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+import zipfile
 import flet as ft
 
 SYS_LANG = "en" if str(os.environ.get("LANG", "es")).lower().startswith("en") else "es"
@@ -61,19 +73,53 @@ def load_cf_vault():
     vault = {"active_id": "", "keys": []}
     if os.path.isfile(vp):
         try:
-            data = json.loads(open(vp, "r", encoding="utf-8").read())
-            if isinstance(data, dict) and isinstance(data.get("keys"), list):
-                vault = data
-        except Exception as ex:
+            with open(vp, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+        except (OSError, UnicodeError, json.JSONDecodeError) as ex:
             log_event(f"Error leyendo bóveda: {ex}", is_err=True)
+            return vault
+
+        if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
+            log_event("Formato inválido en la bóveda de API Keys; se ignoró.", is_err=True)
+            return vault
+
+        keys = [
+            entry for entry in data["keys"]
+            if isinstance(entry, dict)
+            and isinstance(entry.get("id"), str)
+            and isinstance(entry.get("key"), str)
+        ]
+        if len(keys) != len(data["keys"]):
+            log_event("Se ignoraron entradas inválidas de la bóveda de API Keys.", is_err=True)
+        active_id = data.get("active_id", "")
+        if not isinstance(active_id, str):
+            log_event("El ID activo de la bóveda de API Keys no es válido.", is_err=True)
+            active_id = ""
+        vault = {"active_id": active_id, "keys": keys}
     return vault
 
 def save_cf_vault(vault):
     vp = os.path.join(BASE, "cf_keys_vault.json")
+    tmp_path = None
     try:
-        open(vp, "w", encoding="utf-8").write(json.dumps(vault, ensure_ascii=False, indent=2))
-    except Exception as ex:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=BASE, prefix=".cf_keys_", delete=False
+        ) as fp:
+            tmp_path = fp.name
+            json.dump(vault, fp, ensure_ascii=False, indent=2)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, vp)
+        return True
+    except (OSError, TypeError, ValueError) as ex:
         log_event(f"Error guardando bóveda: {ex}", is_err=True)
+        return False
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError as ex:
+                log_event(f"Error limpiando archivo temporal de la bóveda: {ex}", is_err=True)
 
 def get_cf_key():
     v = load_cf_vault()
@@ -85,13 +131,11 @@ def cf_headers():
 
 def install_pack_to_folders(archive_path):
     if not zipfile.is_zipfile(archive_path):
-        raise Exception("El archivo no es un .mcpack/.mcaddon válido.")
+        raise ValueError("El archivo no es un .mcpack/.mcaddon válido.")
     rp_dir, bp_dir = os.path.join(GAME, "resource_packs"), os.path.join(GAME, "behavior_packs")
     os.makedirs(rp_dir, exist_ok=True)
     os.makedirs(bp_dir, exist_ok=True)
-    tmp_dir = os.path.join(BASE, f"_tmp_ext_{int(time.time()*1000)}")
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    os.makedirs(tmp_dir, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix="_tmp_ext_", dir=BASE)
 
     def _unpack(zp, out_d):
         with zipfile.ZipFile(zp, "r") as zf:
@@ -105,32 +149,65 @@ def install_pack_to_folders(archive_path):
                     _unpack(sub_p, sub_out)
                     os.remove(sub_p)
 
-    _unpack(archive_path, tmp_dir)
-    installed = 0
-    for r, _, fs in os.walk(tmp_dir):
-        if "manifest.json" in fs:
-            mp = os.path.join(r, "manifest.json")
-            ptype = "resources"
+    try:
+        _unpack(archive_path, tmp_dir)
+        packs = []
+        for r, _, fs in os.walk(tmp_dir):
+            if "manifest.json" not in fs:
+                continue
+            manifest_path = os.path.join(r, "manifest.json")
             try:
-                raw = open(mp, "r", encoding="utf-8", errors="ignore").read()
+                with open(manifest_path, "r", encoding="utf-8", errors="ignore") as fp:
+                    raw = fp.read()
                 clean = re.sub(r"/\*.*?\*/|(?<!:)//.*", "", raw, flags=re.S)
                 data = json.loads(clean, strict=False)
-                if any(m.get("type") in ("data", "script") for m in data.get("modules", [])):
-                    ptype = "data"
-            except Exception:
-                pass
+            except (OSError, json.JSONDecodeError) as ex:
+                raise ValueError(f"El manifiesto del pack no es JSON válido: {manifest_path}") from ex
+            if not isinstance(data, dict) or not isinstance(data.get("modules"), list):
+                raise ValueError(f"El manifiesto del pack no contiene una lista de módulos: {manifest_path}")
+            if any(not isinstance(module, dict) for module in data["modules"]):
+                raise ValueError(f"El manifiesto del pack contiene módulos inválidos: {manifest_path}")
+            ptype = "data" if any(
+                module.get("type") in ("data", "script") for module in data["modules"]
+            ) else "resources"
+            packs.append((r, ptype))
+
+        if not packs:
+            raise ValueError("No se encontró manifest.json dentro del paquete.")
+
+        for installed, (pack_dir, ptype) in enumerate(packs, start=1):
             dst_base = bp_dir if ptype == "data" else rp_dir
-            fname = os.path.basename(r)
+            fname = os.path.basename(pack_dir)
             if fname.startswith("_tmp_ext_") or fname.endswith("_dir"):
-                fname = os.path.splitext(os.path.basename(archive_path))[0] + f"_{installed+1}"
+                fname = os.path.splitext(os.path.basename(archive_path))[0] + f"_{installed}"
             dst_path = os.path.join(dst_base, fname)
-            shutil.rmtree(dst_path, ignore_errors=True)
-            shutil.copytree(r, dst_path)
-            installed += 1
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    if installed == 0:
-        raise Exception("No se encontró manifest.json dentro del paquete.")
-    return installed
+            install_temp = tempfile.mkdtemp(prefix=".mcstudio_install_", dir=dst_base)
+            staged_path = os.path.join(install_temp, "new")
+            backup_path = os.path.join(install_temp, "previous")
+            preserve_temp = False
+            try:
+                shutil.copytree(pack_dir, staged_path)
+                had_previous = os.path.exists(dst_path)
+                if had_previous:
+                    os.replace(dst_path, backup_path)
+                try:
+                    os.replace(staged_path, dst_path)
+                except OSError as install_error:
+                    if had_previous:
+                        try:
+                            os.replace(backup_path, dst_path)
+                        except OSError as restore_error:
+                            preserve_temp = True
+                            raise OSError(
+                                f"No se pudo instalar el pack y el anterior quedó preservado en {backup_path}."
+                            ) from restore_error
+                    raise install_error
+            finally:
+                if not preserve_temp:
+                    shutil.rmtree(install_temp, ignore_errors=True)
+        return len(packs)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 def run_app_ui(page: ft.Page):
     page.title = "MC Studio Ultra — Android"
     page.theme_mode = ft.ThemeMode.DARK
@@ -138,9 +215,28 @@ def run_app_ui(page: ft.Page):
     page.padding = 12
     lang = SYS_LANG
     dl_pending, dl_recent = [], []
+    dl_state_lock = threading.Lock()
 
     def tr(k):
         return I18N.get(lang, I18N["es"]).get(k, k)
+
+    def finish_download(pending_item, recent_item):
+        with dl_state_lock:
+            for index, item in enumerate(dl_pending):
+                if item is pending_item:
+                    del dl_pending[index]
+                    break
+            dl_recent.insert(0, recent_item)
+
+    def install_recent_pack(pack_path):
+        try:
+            count = install_pack_to_folders(pack_path)
+        except Exception as ex:
+            log_event(f"Error instalando pack reciente {pack_path}: {ex}", is_err=True)
+            notify("No se pudo instalar el pack descargado.", "#ef4444")
+            return
+        refresh_my_mods()
+        notify(f"✅ Instalado ({count} pack/s)", "#10b981")
 
     def notify(msg, color="#10b981"):
         try:
@@ -223,12 +319,16 @@ def run_app_ui(page: ft.Page):
                 def _inst_auto(e, p=fp):
                     try:
                         cnt = install_pack_to_folders(p)
-                        dl_recent.insert(0, {"title": os.path.basename(p), "path": p, "status": f"✅ {cnt} pack(s) instalados"})
-                        refresh_my_mods(); refresh_dl_tab(); close_modal(dlg_scan)
+                        with dl_state_lock:
+                            dl_recent.insert(0, {"title": os.path.basename(p), "path": p, "status": f"✅ {cnt} pack(s) instalados"})
+                        refresh_my_mods()
+                        refresh_dl_tab()
+                        close_modal(dlg_scan)
                         notify(f"✅ Instalado ({cnt} pack/s)", "#10b981")
                     except Exception as err:
                         log_event(f"Fallo auto-install ({err}), abriendo en MC...", is_err=True)
-                        close_modal(dlg_scan); open_with_minecraft(p)
+                        close_modal(dlg_scan)
+                        open_with_minecraft(p)
 
                 items_col.controls.append(ft.Container(
                     bgcolor="#181828", border_radius=12, padding=10,
@@ -262,7 +362,9 @@ def run_app_ui(page: ft.Page):
         nid = f"k_{int(time.time()*1000)}"
         v["keys"].append({"id": nid, "name": "Key Android", "key": kv})
         v["active_id"] = nid
-        save_cf_vault(v)
+        if not save_cf_vault(v):
+            notify("No se pudo guardar la API Key en el dispositivo.", "#ef4444")
+            return
         tutorial_banner.visible = False
         page.update()
         notify("✅ API Key guardada en tu teléfono", "#10b981")
@@ -271,7 +373,7 @@ def run_app_ui(page: ft.Page):
     tutorial_banner = ft.Container(
         visible=not bool(get_cf_key()),
         bgcolor="#161624",
-        border=ft.border.all(1, "#f97316"),
+        border=ft.Border.all(1, "#f97316"),
         border_radius=16,
         padding=12,
         content=ft.Column([
@@ -290,58 +392,58 @@ def run_app_ui(page: ft.Page):
     search_box = ft.TextField(hint_text=tr("search"), bgcolor="#12121c", border_color="#f97316", border_radius=14, expand=True)
 
     def start_download(mod_item, open_in_mc=False):
-        dl_pending.append({"title": mod_item["title"], "mode": "Minecraft" if open_in_mc else "Auto"})
+        pending_item = {"title": mod_item["title"], "mode": "Minecraft" if open_in_mc else "Auto"}
+        with dl_state_lock:
+            dl_pending.append(pending_item)
         refresh_dl_tab()
         notify(f"⬇ Descargando {mod_item['title']}...", "#f97316")
 
         def _worker():
+            temp_path = None
             try:
                 fls = json.loads(urllib.request.urlopen(urllib.request.Request(f"{CF_API}/mods/{mod_item['id']}/files?pageSize=8", headers=cf_headers()), timeout=12).read().decode()).get("data", [])
                 if not fls:
                     raise Exception("Sin archivos disponibles.")
                 tg = next((x for x in fls if x.get("fileName", "").lower().endswith((".mcaddon", ".mcpack", ".zip"))), fls[0])
                 fn = tg["fileName"]
+                safe_name = os.path.basename(fn.replace("\\", "/"))
+                safe_mod_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(mod_item["id"]))
+                if not safe_name or safe_name in (".", "..") or not safe_mod_id:
+                    raise ValueError("Nombre de archivo de descarga inválido.")
                 url = tg.get("downloadUrl") or f"{CF_CDN}/{str(tg['id'])[:4]}/{int(str(tg['id'])[4:])}/{urllib.parse.quote(fn)}"
-                out_file = os.path.join(BASE, fn)
-                req = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=30)
-                with open(out_file, "wb") as fp:
-                    shutil.copyfileobj(req, fp)
-                if dl_pending:
-                    dl_pending.pop(0)
+                out_file = os.path.join(BASE, f"{safe_mod_id}_{safe_name}")
+                with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=30) as req:
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb", dir=BASE, prefix=f".download_{safe_mod_id}_", delete=False
+                    ) as fp:
+                        temp_path = fp.name
+                        shutil.copyfileobj(req, fp)
+                os.replace(temp_path, out_file)
+                temp_path = None
                 if open_in_mc:
-                    dl_recent.insert(0, {"title": mod_item["title"], "path": out_file, "status": "🎮 Listo para abrir en MC"})
+                    finish_download(pending_item, {"title": mod_item["title"], "path": out_file, "status": "🎮 Listo para abrir en MC"})
                     refresh_dl_tab()
                     open_with_minecraft(out_file)
                 else:
                     cnt = install_pack_to_folders(out_file)
-                    dl_recent.insert(0, {"title": mod_item["title"], "path": out_file, "status": f"✅ Instalado ({cnt} pack/s)"})
+                    finish_download(pending_item, {"title": mod_item["title"], "path": out_file, "status": f"✅ Instalado ({cnt} pack/s)"})
                     refresh_my_mods()
                     refresh_dl_tab()
                     notify(f"✅ Instalado: {mod_item['title']}", "#10b981")
             except Exception as ex:
                 log_event(f"Error descarga {mod_item['title']}: {ex}", is_err=True)
-                if dl_pending:
-                    dl_pending.pop(0)
-                dl_recent.insert(0, {"title": mod_item["title"], "path": "", "status": f"❌ Error: {str(ex)[:30]}"})
+                finish_download(pending_item, {"title": mod_item["title"], "path": "", "status": f"❌ Error: {str(ex)[:30]}"})
                 refresh_dl_tab()
                 notify(f"❌ Error: {str(ex)[:45]}", "#ef4444")
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError as ex:
+                        log_event(f"Error limpiando descarga temporal: {ex}", is_err=True)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def search_cf(_=None):
-        if not get_cf_key():
-            tutorial_banner.visible = True
-            page.update()
-            notify("Primero guarda tu API Key arriba 👆", "#f59e0b")
-            return
-        q = urllib.parse.quote((search_box.value or "").strip())
-        store_list.controls.clear()
-        store_list.controls.append(ft.ProgressBar(color="#f97316"))
-        page.update()
-
-        def _fetch():
-            cards = []
-            try:
     def search_cf(_=None):
         if not get_cf_key():
             tutorial_banner.visible = True
@@ -362,7 +464,7 @@ def run_app_ui(page: ft.Page):
                     logo = (m.get("logo") or {}).get("thumbnailUrl") or ""
                     item = {"id": m["id"], "title": m.get("name", "Mod"), "desc": m.get("summary", ""), "pop": m.get("downloadCount", 0)}
                     cards.append(ft.Container(
-                        bgcolor="#0f0f17", border=ft.border.all(1, "#1e1e2e"), border_radius=16, padding=12,
+                        bgcolor="#0f0f17", border=ft.Border.all(1, "#1e1e2e"), border_radius=16, padding=12,
                         content=ft.Column([
                             ft.Row([
                                 ft.Image(src=logo, width=54, height=54, border_radius=10) if logo else ft.Icon(ft.Icons.EXTENSION, color="#f97316", size=44),
@@ -392,17 +494,33 @@ def run_app_ui(page: ft.Page):
         sub = "resource_packs" if ptype == "Resource" else "behavior_packs"
         src_p = os.path.join(GAME if active else DIS, sub, name)
         dst_p = os.path.join(DIS if active else GAME, sub, name)
-        os.makedirs(os.path.dirname(dst_p), exist_ok=True)
-        if os.path.exists(src_p):
+        try:
+            os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+            if not os.path.exists(src_p):
+                notify(f"No se encontró el pack: {name}", "#f59e0b")
+                return
+            if os.path.exists(dst_p):
+                notify(f"Ya existe otro pack llamado {name} en el destino.", "#f59e0b")
+                return
             shutil.move(src_p, dst_p)
             refresh_my_mods()
             notify(f"{'⏸ Pausado' if active else '▶ Activado'}: {name}", "#f59e0b" if active else "#10b981")
+        except OSError as ex:
+            log_event(f"Error cambiando estado del pack {name}: {ex}", is_err=True)
+            notify(f"No se pudo cambiar el estado de {name}.", "#ef4444")
 
     def delete_local_mod(name, ptype, active):
         sub = "resource_packs" if ptype == "Resource" else "behavior_packs"
-        shutil.rmtree(os.path.join(GAME if active else DIS, sub, name), ignore_errors=True)
-        refresh_my_mods()
-        notify(f"🗑 Eliminado: {name}", "#ef4444")
+        pack_path = os.path.join(GAME if active else DIS, sub, name)
+        try:
+            shutil.rmtree(pack_path)
+            refresh_my_mods()
+            notify(f"🗑 Eliminado: {name}", "#ef4444")
+        except FileNotFoundError:
+            notify(f"No se encontró el pack: {name}", "#f59e0b")
+        except OSError as ex:
+            log_event(f"Error eliminando el pack {name}: {ex}", is_err=True)
+            notify(f"No se pudo eliminar {name}.", "#ef4444")
 
     def refresh_my_mods(_=None):
         mods_list.controls.clear()
@@ -417,7 +535,7 @@ def run_app_ui(page: ft.Page):
                         continue
                     found += 1
                     mods_list.controls.append(ft.Container(
-                        bgcolor="#0f0f17", border=ft.border.all(1, "#10b981" if active else "#334155"), border_radius=14, padding=10,
+                        bgcolor="#0f0f17", border=ft.Border.all(1, "#10b981" if active else "#334155"), border_radius=14, padding=10,
                         content=ft.Row([
                             ft.Icon(ft.Icons.EXTENSION if ptype == "Behavior" else ft.Icons.PALETTE, color="#34d399" if active else "#94a3b8", size=28),
                             ft.Column([
@@ -437,18 +555,21 @@ def run_app_ui(page: ft.Page):
     def refresh_dl_tab():
         dl_list.controls.clear()
         dl_list.controls.append(ft.Text("⏳ DESCARGAS PENDIENTES", size=12, weight=ft.FontWeight.BOLD, color="#fbbf24"))
-        if not dl_pending:
+        with dl_state_lock:
+            pending_items = list(dl_pending)
+            recent_items = list(dl_recent[:20])
+        if not pending_items:
             dl_list.controls.append(ft.Text("Sin descargas en cola", size=11, color="#64748b"))
-        for it in dl_pending:
+        for it in pending_items:
             dl_list.controls.append(ft.Container(bgcolor="#11111a", border_radius=12, padding=10, content=ft.Row([ft.ProgressRing(width=18, height=18, color="#f97316"), ft.Text(f"Descargando: {it['title']}", color="#ffffff", size=12)])))
         dl_list.controls.append(ft.Divider(color="#1e1e2e"))
         dl_list.controls.append(ft.Text("✅ DESCARGAS RECIENTES", size=12, weight=ft.FontWeight.BOLD, color="#34d399"))
-        if not dl_recent:
+        if not recent_items:
             dl_list.controls.append(ft.Text("Sin descargas recientes", size=11, color="#64748b"))
-        for it in dl_recent[:20]:
+        for it in recent_items:
             fp = it.get("path", "")
             btns = [
-                ft.FilledButton("⚡ Auto", bgcolor="#10b981", color="#000000", on_click=lambda e, p=fp: (install_pack_to_folders(p), refresh_my_mods(), notify("Instalado", "#10b981"))),
+                ft.FilledButton("⚡ Auto", bgcolor="#10b981", color="#000000", on_click=lambda e, p=fp: install_recent_pack(p)),
                 ft.FilledButton("🎮 Abrir MC", bgcolor="#3b82f6", color="#ffffff", on_click=lambda e, p=fp: open_with_minecraft(p))
             ] if (fp and os.path.isfile(fp)) else []
             dl_list.controls.append(ft.Container(bgcolor="#11111a", border_radius=12, padding=10, content=ft.Column([ft.Text(it["title"], size=13, weight=ft.FontWeight.BOLD, color="#ffffff"), ft.Text(it["status"], size=11, color="#34d399"), ft.Row(btns, spacing=8) if btns else ft.Container()], spacing=6)))
@@ -459,8 +580,8 @@ def run_app_ui(page: ft.Page):
             opt = os.path.join(GAME, "minecraftpe", "options.txt")
             os.makedirs(os.path.dirname(opt), exist_ok=True)
             lines = open(opt, "r", errors="ignore").readlines() if os.path.isfile(opt) else []
-            out = [f"gfx_viewdistance:{ch*16}\n" if l.startswith("gfx_viewdistance:") else l for l in lines]
-            if not any(l.startswith("gfx_viewdistance:") for l in out):
+            out = [f"gfx_viewdistance:{ch*16}\n" if line.startswith("gfx_viewdistance:") else line for line in lines]
+            if not any(line.startswith("gfx_viewdistance:") for line in out):
                 out.append(f"gfx_viewdistance:{ch*16}\n")
             open(opt, "w").writelines(out)
             notify(f"🔭 Renderizado desbloqueado a {ch} chunks", "#38bdf8")
@@ -474,9 +595,9 @@ def run_app_ui(page: ft.Page):
             os.makedirs(os.path.dirname(opt), exist_ok=True)
             lines = open(opt, "r", errors="ignore").readlines() if os.path.isfile(opt) else []
             tw = {"gfx_viewdistance:": "gfx_viewdistance:128\n", "gfx_particleviewdistance:": "gfx_particleviewdistance:32\n", "gfx_vsync:": "gfx_vsync:0\n"}
-            out = [next((v for k, v in tw.items() if l.startswith(k)), l) for l in lines]
+            out = [next((v for k, v in tw.items() if line.startswith(k)), line) for line in lines]
             for k, v in tw.items():
-                if not any(l.startswith(k) for l in out):
+                if not any(line.startswith(k) for line in out):
                     out.append(v)
             open(opt, "w").writelines(out)
             notify("🚀 options.txt optimizado a 60 FPS", "#06b6d4")
@@ -490,32 +611,55 @@ def run_app_ui(page: ft.Page):
             log_event("minecraftWorlds no accesible", is_err=True)
             notify("No se encontraron mundos", "#f59e0b")
             return
-        shutil.make_archive(os.path.join(WBKP, f"Mundos_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}"), "zip", wdir)
-        notify("💾 Respaldo guardado", "#10b981")
+        backup_base = os.path.join(WBKP, f"Mundos_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}")
+        suffix = 1
+        while os.path.exists(f"{backup_base}.zip"):
+            backup_base = os.path.join(WBKP, f"Mundos_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{suffix}")
+            suffix += 1
+        try:
+            backup_path = shutil.make_archive(backup_base, "zip", wdir)
+            notify(f"💾 Respaldo guardado: {os.path.basename(backup_path)}", "#10b981")
+        except OSError as ex:
+            log_event(f"Error creando respaldo de mundos: {ex}", is_err=True)
+            notify("No se pudo crear el respaldo de mundos.", "#ef4444")
 
     def export_share_pack(_=None):
-        tmp = os.path.join(BASE, "_tmp_share")
-        shutil.rmtree(tmp, ignore_errors=True)
-        os.makedirs(tmp, exist_ok=True)
-        cnt = 0
-        for sub in ("resource_packs", "behavior_packs"):
-            sp = os.path.join(GAME, sub)
-            if os.path.isdir(sp):
-                for m in os.listdir(sp):
-                    shutil.copytree(os.path.join(sp, m), os.path.join(tmp, f"{sub[:2]}_{m}"), dirs_exist_ok=True)
-                    cnt += 1
-        if cnt == 0:
+        tmp = tempfile.mkdtemp(prefix="_tmp_share_", dir=BASE)
+        try:
+            pack_files = []
+            for sub, prefix in (("resource_packs", "RP"), ("behavior_packs", "BP")):
+                source_dir = os.path.join(GAME, sub)
+                if not os.path.isdir(source_dir):
+                    continue
+                for pack_name in sorted(os.listdir(source_dir)):
+                    pack_dir = os.path.join(source_dir, pack_name)
+                    if not os.path.isdir(pack_dir):
+                        continue
+                    pack_path = os.path.join(tmp, f"{prefix}_{pack_name}.mcpack")
+                    with zipfile.ZipFile(pack_path, "w", zipfile.ZIP_DEFLATED) as pack_zip:
+                        for current_dir, _, files in os.walk(pack_dir):
+                            for filename in files:
+                                file_path = os.path.join(current_dir, filename)
+                                arcname = os.path.relpath(file_path, pack_dir)
+                                pack_zip.write(file_path, arcname)
+                    pack_files.append(pack_path)
+
+            if not pack_files:
+                notify("Sin mods activos", "#f59e0b")
+                return
+
+            final_mc = os.path.join(BASE, "Mi_Pack_Android.mcaddon")
+            temp_addon = os.path.join(tmp, "Mi_Pack_Android.mcaddon")
+            with zipfile.ZipFile(temp_addon, "w", zipfile.ZIP_DEFLATED) as addon_zip:
+                for pack_path in pack_files:
+                    addon_zip.write(pack_path, os.path.basename(pack_path))
+            os.replace(temp_addon, final_mc)
+            open_with_minecraft(final_mc)
+        except (OSError, zipfile.BadZipFile) as ex:
+            log_event(f"Error exportando el pack para compartir: {ex}", is_err=True)
+            notify("No se pudo exportar el pack.", "#ef4444")
+        finally:
             shutil.rmtree(tmp, ignore_errors=True)
-            notify("Sin mods activos", "#f59e0b")
-            return
-        out_p = os.path.join(BASE, "Mi_Pack_Android")
-        shutil.make_archive(out_p, "zip", tmp)
-        final_mc = out_p + ".mcaddon"
-        if os.path.exists(final_mc):
-            os.remove(final_mc)
-        shutil.move(out_p + ".zip", final_mc)
-        shutil.rmtree(tmp, ignore_errors=True)
-        open_with_minecraft(final_mc)
 
     def open_logs_dialog(_=None):
         try:
@@ -531,11 +675,14 @@ def run_app_ui(page: ft.Page):
             notify("📋 Log completo copiado al portapapeles", "#38bdf8")
 
         def clear_logs(e):
-            BOOT_ERRORS.clear()
             try:
-                open(LOG_FILE, "w").write("")
-            except Exception:
-                pass
+                with open(LOG_FILE, "w", encoding="utf-8"):
+                    pass
+            except OSError as ex:
+                log_event(f"Error limpiando el registro: {ex}", is_err=True)
+                notify("No se pudieron limpiar los logs.", "#ef4444")
+                return
+            BOOT_ERRORS.clear()
             log_box.value = "✅ Registro limpiado."
             page.update()
 
