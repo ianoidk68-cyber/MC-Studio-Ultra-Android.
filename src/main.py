@@ -21,7 +21,26 @@ I18N = {
 }
 
 SAFE_HOME = os.path.expanduser("~") if os.path.expanduser("~") not in ("", "/") else os.getcwd()
-BASE = os.path.join(SAFE_HOME, "MC_Studio_Ultra")
+
+def resolve_app_data_dir(app_storage_data=None, home=None, temp_dir=None):
+    candidates = []
+    if app_storage_data:
+        candidates.append(app_storage_data)
+    if home and home not in ("", "/"):
+        candidates.append(os.path.join(home, "MC_Studio_Ultra"))
+    candidates.append(os.path.join(temp_dir or tempfile.gettempdir(), "MC_Studio_Ultra"))
+    for candidate in candidates:
+        try:
+            os.makedirs(candidate, exist_ok=True)
+            fd, probe_path = tempfile.mkstemp(prefix=".mcstudio_write_test_", dir=candidate)
+            os.close(fd)
+            os.remove(probe_path)
+            return os.path.abspath(candidate)
+        except OSError:
+            continue
+    raise OSError("No se encontró almacenamiento privado escribible para MC Studio Ultra.")
+
+BASE = resolve_app_data_dir(os.environ.get("FLET_APP_STORAGE_DATA"), SAFE_HOME)
 PUBLIC_DL = "/storage/emulated/0/Download"
 PUBLIC_STUDIO = "/storage/emulated/0/Download/MC_Studio_Ultra"
 BEDROCK_GAME_CANDIDATES = [
@@ -130,6 +149,43 @@ def is_bedrock_target_dir(path):
             or is_bedrock_game_dir(path)
         )
     )
+
+def update_bedrock_options_file(game_dir, backup_dir, updates):
+    if not is_bedrock_game_dir(game_dir):
+        raise FileNotFoundError(
+            "No se detectó Bedrock. Configura su carpeta en Herramientas > Carpetas de juego."
+        )
+    options_dir = os.path.join(game_dir, "minecraftpe")
+    options_path = os.path.join(options_dir, "options.txt")
+    if not os.path.isfile(options_path):
+        raise FileNotFoundError(
+            "No existe minecraftpe/options.txt. Abre Minecraft Bedrock una vez y vuelve a intentarlo."
+        )
+    with open(options_path, "r", encoding="utf-8", errors="ignore") as fp:
+        lines = fp.readlines()
+    os.makedirs(backup_dir, exist_ok=True)
+    shutil.copy2(options_path, os.path.join(backup_dir, f"options_{time.time_ns()}.txt"))
+    output = []
+    written = set()
+    for line in lines:
+        key = line.partition(":")[0]
+        if key in updates:
+            if key not in written:
+                output.append(f"{key}:{updates[key]}\n")
+                written.add(key)
+        else:
+            output.append(line)
+    for key, value in updates.items():
+        if key not in written:
+            output.append(f"{key}:{value}\n")
+    fd, temp_path = tempfile.mkstemp(prefix="options_", dir=options_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.writelines(output)
+        os.replace(temp_path, options_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
 
 def detect_bedrock_game_dir():
     return next((path for path in BEDROCK_GAME_CANDIDATES if is_bedrock_game_dir(path)), "")
@@ -1107,43 +1163,14 @@ def run_app_ui(page: ft.Page):
         page.update()
 
     def update_bedrock_options(updates):
-        if not bedrock_install_target_ready():
-            raise FileNotFoundError("No se detectó una carpeta de datos de Minecraft Bedrock.")
-        options_path = os.path.join(GAME, "minecraftpe", "options.txt")
-        os.makedirs(os.path.dirname(options_path), exist_ok=True)
-        lines = []
-        if os.path.isfile(options_path):
-            with open(options_path, "r", encoding="utf-8", errors="ignore") as fp:
-                lines = fp.readlines()
-            backup_dir = os.path.join(BASE, "Respaldo_opciones")
-            os.makedirs(backup_dir, exist_ok=True)
-            shutil.copy2(options_path, os.path.join(backup_dir, f"options_{time.time_ns()}.txt"))
-        output = []
-        written = set()
-        for line in lines:
-            key = line.partition(":")[0]
-            if key in updates:
-                if key not in written:
-                    output.append(f"{key}:{updates[key]}\n")
-                    written.add(key)
-            else:
-                output.append(line)
-        for key, value in updates.items():
-            if key not in written:
-                output.append(f"{key}:{value}\n")
-        fd, temp_path = tempfile.mkstemp(prefix="options_", dir=os.path.dirname(options_path))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fp:
-                fp.writelines(output)
-            os.replace(temp_path, options_path)
-        finally:
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
+        update_bedrock_options_file(GAME, os.path.join(BASE, "Respaldo_opciones"), updates)
 
     def apply_chunks(ch):
         try:
             update_bedrock_options({"gfx_viewdistance": ch})
             notify(f"🔭 Distancia configurada a {ch} chunks (el juego puede limitarla).", "#38bdf8")
+        except FileNotFoundError as ex:
+            notify(str(ex), "#f59e0b")
         except Exception as ex:
             log_event(f"Error editando chunks: {ex}", is_err=True)
             notify(f"No se pudo actualizar options.txt: {str(ex)[:65]}", "#ef4444")
@@ -1152,6 +1179,8 @@ def run_app_ui(page: ft.Page):
         try:
             update_bedrock_options({"gfx_viewdistance": 8, "gfx_particleviewdistance": 0})
             notify("🚀 Perfil ligero aplicado: 8 chunks y partículas reducidas. Se guardó una copia previa.", "#06b6d4")
+        except FileNotFoundError as ex:
+            notify(str(ex), "#f59e0b")
         except Exception as ex:
             log_event(f"Error boost FPS: {ex}", is_err=True)
             notify(f"No se pudo aplicar el perfil: {str(ex)[:65]}", "#ef4444")
@@ -1159,6 +1188,15 @@ def run_app_ui(page: ft.Page):
     def restore_options(_=None):
         try:
             backup_dir = os.path.join(BASE, "Respaldo_opciones")
+            options_dir = os.path.join(GAME, "minecraftpe")
+            options_path = os.path.join(options_dir, "options.txt")
+            if not is_bedrock_game_dir(GAME):
+                raise FileNotFoundError(
+                    "No se detectó Bedrock. Configura su carpeta en Herramientas > Carpetas de juego."
+                )
+            if not os.path.isdir(backup_dir):
+                notify("Aún no hay una copia de options.txt para restaurar.", "#f59e0b")
+                return
             backups = sorted(
                 (os.path.join(backup_dir, name) for name in os.listdir(backup_dir) if name.startswith("options_") and name.endswith(".txt")),
                 reverse=True,
@@ -1166,10 +1204,14 @@ def run_app_ui(page: ft.Page):
             if not backups:
                 notify("Aún no hay una copia de options.txt para restaurar.", "#f59e0b")
                 return
-            options_path = os.path.join(GAME, "minecraftpe", "options.txt")
-            os.makedirs(os.path.dirname(options_path), exist_ok=True)
+            if not os.path.isdir(options_dir):
+                raise FileNotFoundError(
+                    "No existe la carpeta minecraftpe. Abre Minecraft Bedrock una vez y vuelve a intentarlo."
+                )
             shutil.copy2(backups[0], options_path)
             notify("✅ Se restauró la copia más reciente de options.txt.", "#10b981")
+        except FileNotFoundError as ex:
+            notify(str(ex), "#f59e0b")
         except Exception as ex:
             log_event(f"Error restaurando options.txt: {ex}", is_err=True)
             notify(f"No se pudo restaurar: {str(ex)[:65]}", "#ef4444")
@@ -1317,6 +1359,7 @@ def run_app_ui(page: ft.Page):
         ])),
         ft.Container(bgcolor="#0f0f17", border_radius=16, padding=14, content=ft.Column([
             ft.Text("⚡ Rendimiento, respaldo y diagnóstico", size=14, weight=ft.FontWeight.BOLD, color="#f97316"),
+            ft.Text("Las opciones de Bedrock requieren una carpeta configurada y un minecraftpe/options.txt ya creado por el juego.", size=11, color="#94a3b8"),
             ft.FilledButton("🚀 Perfil ligero Bedrock (reversible)", bgcolor="#06b6d4", color="#000000", width=340, on_click=boost_fps),
             ft.OutlinedButton("↩ Restaurar options.txt anterior", on_click=restore_options),
             ft.FilledButton("💾 Respaldar Todos los Mundos", bgcolor="#2563eb", color="#ffffff", width=340, on_click=backup_worlds),

@@ -39,6 +39,54 @@ class InstallationTests(unittest.TestCase):
         app.GAME = str(self.root / "bedrock")
         Path(app.BASE).mkdir()
 
+    def test_prefers_flet_application_storage_and_falls_back_when_it_is_unwritable(self):
+        private_storage = self.root / "app-private"
+        resolved = app.resolve_app_data_dir(
+            app_storage_data=str(private_storage),
+            home=str(self.root / "home"),
+            temp_dir=str(self.root / "temp"),
+        )
+        self.assertEqual(resolved, str(private_storage))
+        self.assertTrue(Path(resolved).is_dir())
+
+        blocked_path = self.root / "not-a-directory"
+        blocked_path.write_text("block mkdir here", encoding="utf-8")
+        fallback_home = self.root / "fallback-home"
+        resolved = app.resolve_app_data_dir(
+            app_storage_data=str(blocked_path),
+            home=str(fallback_home),
+            temp_dir=str(self.root / "temp"),
+        )
+        self.assertEqual(resolved, str(fallback_home / "MC_Studio_Ultra"))
+
+    def test_bedrock_tools_do_not_create_options_for_a_missing_game(self):
+        game_dir = self.root / "not-installed"
+        game_dir.mkdir()
+        with self.assertRaisesRegex(FileNotFoundError, "No se detectó Bedrock"):
+            app.update_bedrock_options_file(str(game_dir), str(self.root / "backups"), {"gfx_viewdistance": 8})
+        self.assertFalse((game_dir / "minecraftpe").exists())
+
+    def test_bedrock_options_update_keeps_backup_and_modifies_existing_options(self):
+        game_dir = self.root / "bedrock-options"
+        minecraftpe = game_dir / "minecraftpe"
+        minecraftpe.mkdir(parents=True)
+        (game_dir / "resource_packs").mkdir()
+        options = minecraftpe / "options.txt"
+        options.write_text("gfx_viewdistance:10\nother:value\n", encoding="utf-8")
+        backup_dir = self.root / "backups"
+
+        app.update_bedrock_options_file(
+            str(game_dir), str(backup_dir), {"gfx_viewdistance": 8, "gfx_particleviewdistance": 0}
+        )
+
+        self.assertEqual(
+            options.read_text(encoding="utf-8"),
+            "gfx_viewdistance:8\nother:value\ngfx_particleviewdistance:0\n",
+        )
+        backups = list(backup_dir.glob("options_*.txt"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), "gfx_viewdistance:10\nother:value\n")
+
     def test_installs_nested_addon_packs_without_overwriting_existing_packs(self):
         addon_path = self.root / "test.mcaddon"
         with zipfile.ZipFile(addon_path, "w") as addon:
