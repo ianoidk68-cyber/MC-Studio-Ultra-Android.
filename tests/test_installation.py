@@ -1,3 +1,4 @@
+import atexit
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import zipfile
 
 
 _test_home = tempfile.TemporaryDirectory(prefix="mcstudio-test-home-")
+atexit.register(_test_home.cleanup)
 _original_home = os.environ.get("HOME")
 os.environ["HOME"] = _test_home.name
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -100,6 +102,20 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(loaded[0]["title"], "Interrupted mod")
         self.assertIn("interrumpida", loaded[0]["status"])
         self.assertEqual(loaded[0]["edition"], "java")
+
+    def test_api_key_vault_recovers_when_active_key_was_removed(self):
+        app.save_cf_vault({
+            "active_id": "missing",
+            "keys": [
+                {"id": "first", "name": "First", "key": "first-key-value"},
+                {"id": "second", "name": "Second", "key": "second-key-value"},
+            ],
+        })
+
+        vault = app.load_cf_vault()
+
+        self.assertEqual(vault["active_id"], "first")
+        self.assertEqual(app.get_cf_key(), "first-key-value")
 
     def test_retries_curseforge_download_after_stale_url_returns_404(self):
         payload = io.BytesIO()

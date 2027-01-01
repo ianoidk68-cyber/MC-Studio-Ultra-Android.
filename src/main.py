@@ -236,7 +236,8 @@ def load_cf_vault():
     vault = {"active_id": "", "keys": []}
     if os.path.isfile(vp):
         try:
-            data = json.loads(open(vp, "r", encoding="utf-8").read())
+            with open(vp, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
             if isinstance(data, dict) and isinstance(data.get("keys"), list):
                 vault = {
                     "active_id": str(data.get("active_id", "")),
@@ -249,6 +250,8 @@ def load_cf_vault():
                 }
         except Exception as ex:
             log_event(f"Error leyendo bóveda: {ex}", is_err=True)
+    if vault["keys"] and not any(key["id"] == vault["active_id"] for key in vault["keys"]):
+        vault["active_id"] = vault["keys"][0]["id"]
     return vault
 
 def save_cf_vault(vault):
@@ -589,6 +592,7 @@ def run_app_ui(page: ft.Page):
     download_directory = {"value": configured_paths["downloads"]}
     game_path_fields = {}
     search_generation = {"value": 0}
+    startup_search = {"complete": not bool(get_cf_key())}
     folder_picker = ft.FilePicker()
     try:
         if hasattr(page, "services") and folder_picker not in page.services:
@@ -758,6 +762,196 @@ def run_app_ui(page: ft.Page):
             dlg.open = False
             page.update()
 
+    def open_key_manager(_=None):
+        key_name_input = ft.TextField(
+            label="Nombre para esta key",
+            hint_text="Personal, prueba, respaldo…",
+            bgcolor="#181828",
+            border_color="#334155",
+        )
+        key_value_input = ft.TextField(
+            label="API Key de CurseForge",
+            hint_text="Pega tu API key",
+            password=True,
+            can_reveal_password=True,
+            bgcolor="#181828",
+            border_color="#334155",
+        )
+        key_entries = ft.Column(spacing=8)
+
+        def persist_vault(vault):
+            if not save_cf_vault(vault):
+                notify("No se pudieron guardar las API keys. Revisa el almacenamiento y los logs.", "#ef4444")
+                return False
+            return True
+
+        def activate_key(key_id):
+            vault = load_cf_vault()
+            if not any(item["id"] == key_id for item in vault["keys"]):
+                notify("La key ya no está disponible.", "#ef4444")
+                render_keys()
+                return
+            vault["active_id"] = key_id
+            if persist_vault(vault):
+                render_keys()
+                notify("✅ API key activa. Se usará en las próximas consultas.", "#10b981")
+                search_cf(initial=True)
+
+        def delete_key(key_id):
+            vault = load_cf_vault()
+            vault["keys"] = [item for item in vault["keys"] if item["id"] != key_id]
+            if vault.get("active_id") == key_id:
+                vault["active_id"] = vault["keys"][0]["id"] if vault["keys"] else ""
+            if persist_vault(vault):
+                render_keys()
+                if not vault["keys"]:
+                    tutorial_banner.visible = True
+                    store_list.controls.clear()
+                    page.update()
+                else:
+                    search_cf(initial=True)
+                notify("Key eliminada del almacenamiento de esta app.", "#f59e0b")
+
+        def confirm_delete_key(key_id, display_name):
+            confirm_dialog = ft.AlertDialog(
+                modal=True,
+                title=ft.Text("Quitar API key"),
+                content=ft.Text(f"¿Quitar «{display_name}» de este dispositivo?"),
+                actions=[
+                    ft.TextButton("Cancelar", on_click=lambda e: close_modal(confirm_dialog)),
+                    ft.FilledButton(
+                        "Quitar",
+                        bgcolor="#ef4444",
+                        color="#ffffff",
+                        on_click=lambda e: (close_modal(confirm_dialog), delete_key(key_id)),
+                    ),
+                ],
+            )
+            show_modal(confirm_dialog)
+
+        async def test_key(key_id):
+            vault = load_cf_vault()
+            key = next((item["key"] for item in vault["keys"] if item["id"] == key_id), "")
+            if not key:
+                notify("No se encontró esa API key.", "#ef4444")
+                return
+            params = urllib.parse.urlencode({"gameId": 432, "pageSize": 1, "index": 0})
+
+            def validate():
+                request = urllib.request.Request(
+                    f"{CF_API}/mods/search?{params}",
+                    headers={"User-Agent": "MCStudioUltraAndroid/1.0", "Accept": "application/json", "x-api-key": key},
+                )
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    return response.status
+
+            try:
+                await asyncio.to_thread(validate)
+                notify("✅ CurseForge aceptó la key.", "#10b981")
+            except urllib.error.HTTPError as ex:
+                if ex.code in (401, 403):
+                    notify(f"CurseForge rechazó esta key (HTTP {ex.code}).", "#ef4444")
+                else:
+                    notify(f"No se pudo validar la key: HTTP {ex.code}.", "#f59e0b")
+            except Exception as ex:
+                notify(f"No se pudo conectar para probar la key: {str(ex)[:60]}", "#f59e0b")
+
+        def render_keys():
+            vault = load_cf_vault()
+            key_entries.controls.clear()
+            if not vault["keys"]:
+                key_entries.controls.append(
+                    ft.Text("Aún no hay keys guardadas. Añade una abajo.", color="#94a3b8", size=12)
+                )
+            for entry in vault["keys"]:
+                active = entry["id"] == vault.get("active_id")
+                key_name = entry.get("name") or "CurseForge"
+                masked = f"{entry['key'][:5]}••••••{entry['key'][-4:]}" if len(entry["key"]) > 9 else "••••••••"
+                key_entries.controls.append(
+                    ft.Container(
+                        bgcolor="#151522",
+                        border=ft.Border.all(1, "#10b981" if active else "#262638"),
+                        border_radius=12,
+                        padding=10,
+                        animate_opacity=ft.Animation(220, ft.AnimationCurve.EASE_OUT),
+                        content=ft.Column([
+                            ft.Row([
+                                ft.Column([
+                                    ft.Text(f"{'🟢 ACTIVA · ' if active else ''}{key_name}", color="#ffffff", weight=ft.FontWeight.BOLD, size=12),
+                                    ft.Text(masked, color="#94a3b8", size=11),
+                                ], expand=True, spacing=3),
+                                ft.IconButton(
+                                    ft.Icons.DELETE_OUTLINE,
+                                    tooltip="Quitar key",
+                                    icon_color="#f87171",
+                                    on_click=lambda e, kid=entry["id"], name=key_name: confirm_delete_key(kid, name),
+                                ),
+                            ]),
+                            ft.Row([
+                                ft.OutlinedButton(
+                                    "En uso" if active else "Usar",
+                                    expand=True,
+                                    disabled=active,
+                                    on_click=lambda e, kid=entry["id"]: activate_key(kid),
+                                ),
+                                ft.TextButton("Probar", on_click=lambda e, kid=entry["id"]: page.run_task(test_key, kid)),
+                            ], spacing=6),
+                        ], spacing=5),
+                    )
+                )
+            page.update()
+
+        def add_key(_=None):
+            name = (key_name_input.value or "").strip() or f"CurseForge {len(load_cf_vault()['keys']) + 1}"
+            key = (key_value_input.value or "").strip()
+            if len(key) < 12:
+                notify("Pega una API key válida de CurseForge.", "#ef4444")
+                return
+            vault = load_cf_vault()
+            if any(item["key"] == key for item in vault["keys"]):
+                notify("Esa API key ya está guardada.", "#f59e0b")
+                return
+            key_id = f"k_{time.time_ns()}"
+            vault["keys"].append({"id": key_id, "name": name, "key": key})
+            vault["active_id"] = key_id
+            if persist_vault(vault):
+                key_name_input.value = ""
+                key_value_input.value = ""
+                render_keys()
+                notify("✅ Key guardada de forma privada en este dispositivo.", "#10b981")
+                search_cf(initial=True)
+
+        render_keys()
+        key_dialog = ft.AlertDialog(
+            modal=True,
+            bgcolor="#11111a",
+            title=ft.Text("🔑 Administrar API keys", color="#38bdf8", weight=ft.FontWeight.BOLD),
+            content=ft.Container(
+                width=340,
+                height=500,
+                content=ft.Column([
+                    ft.Text(
+                        "Guarda varias keys, prueba su acceso y elige cuál se enviará a CurseForge. Las keys se muestran ocultas.",
+                        color="#94a3b8",
+                        size=11,
+                    ),
+                    key_entries,
+                    ft.Divider(color="#262638"),
+                    key_name_input,
+                    key_value_input,
+                    ft.FilledButton(
+                        "＋ Guardar key",
+                        bgcolor="#10b981",
+                        color="#000000",
+                        expand=True,
+                        on_click=add_key,
+                    ),
+                ], spacing=10, scroll=ft.ScrollMode.ADAPTIVE),
+            ),
+            actions=[ft.TextButton("Cerrar", on_click=lambda e: close_modal(key_dialog))],
+        )
+        show_modal(key_dialog)
+
     def open_with_minecraft(file_path):
         if not os.path.isfile(file_path):
             log_event(f"Archivo no encontrado: {file_path}", is_err=True)
@@ -828,8 +1022,10 @@ def run_app_ui(page: ft.Page):
             notify("Pega una API Key válida ($2a$10$...)", "#ef4444")
             return
         v = load_cf_vault()
-        nid = f"k_{int(time.time()*1000)}"
-        v["keys"].append({"id": nid, "name": "Key Android", "key": kv})
+        existing = next((key for key in v["keys"] if key["key"] == kv), None)
+        nid = existing["id"] if existing else f"k_{time.time_ns()}"
+        if not existing:
+            v["keys"].append({"id": nid, "name": "Key Android", "key": kv})
         v["active_id"] = nid
         if not save_cf_vault(v):
             notify("No se pudo guardar la API Key. Revisa el almacenamiento y los logs.", "#ef4444")
@@ -837,7 +1033,7 @@ def run_app_ui(page: ft.Page):
         tutorial_banner.visible = False
         page.update()
         notify("✅ API Key guardada en tu teléfono", "#10b981")
-        search_cf()
+        search_cf(initial=True)
 
     tutorial_banner = ft.Container(
         visible=not bool(get_cf_key()),
@@ -853,7 +1049,8 @@ def run_app_ui(page: ft.Page):
             ft.Row([
                 ft.FilledButton("🌐 Ir a CurseForge", bgcolor="#334155", color="#ffffff", expand=True, on_click=lambda e: launch_url("https://curseforge.com", "No se pudo abrir CurseForge")),
                 ft.FilledButton(tr("tut_btn"), bgcolor="#10b981", color="#000000", expand=True, on_click=save_inline_key),
-            ], spacing=8)
+            ], spacing=8),
+            ft.TextButton("🔑 Administrar varias API keys", on_click=open_key_manager),
         ], spacing=8)
     )
 
@@ -1256,16 +1453,17 @@ def run_app_ui(page: ft.Page):
 
         page.run_task(fetch_details)
 
-    def search_cf(_=None):
+    def search_cf(_=None, initial=False):
         if not get_cf_key():
             tutorial_banner.visible = True
             page.update()
             notify("Primero guarda tu API Key arriba 👆", "#f59e0b")
             return
         query = (search_box.value or "").strip()
-        if not query:
+        if not query and not initial:
             notify("Escribe el nombre del mod o addon que quieres buscar.", "#f59e0b")
             return
+        startup_search["complete"] = False
         search_generation["value"] += 1
         generation = search_generation["value"]
         game_edition = edition["value"]
@@ -1350,6 +1548,9 @@ def run_app_ui(page: ft.Page):
                 store_list.controls.clear()
                 store_list.controls.append(ft.Text(f"Error CurseForge: {ex}", color="#ef4444"))
                 page.update()
+            finally:
+                if generation == search_generation["value"]:
+                    startup_search["complete"] = True
 
         page.run_task(_fetch)
     mods_list = ft.Column(spacing=8, scroll=ft.ScrollMode.ADAPTIVE, expand=True)
@@ -1704,17 +1905,13 @@ def run_app_ui(page: ft.Page):
         ft.Container(bgcolor="#0f0f17", border_radius=16, padding=14, content=ft.Column([
             ft.Text("⚡ Rendimiento, respaldo y diagnóstico", size=14, weight=ft.FontWeight.BOLD, color="#f97316"),
             ft.Text("Las opciones de Bedrock requieren una carpeta configurada y un minecraftpe/options.txt ya creado por el juego.", size=11, color="#94a3b8"),
-            ft.FilledButton("🚀 Perfil ligero Bedrock (reversible)", bgcolor="#06b6d4", color="#000000", width=340, on_click=boost_fps),
+            ft.FilledButton("🚀 Perfil ligero Bedrock (reversible)", bgcolor="#06b6d4", color="#000000", expand=True, on_click=boost_fps),
             ft.OutlinedButton("↩ Restaurar options.txt anterior", on_click=restore_options),
-            ft.FilledButton("💾 Respaldar Todos los Mundos", bgcolor="#2563eb", color="#ffffff", width=340, on_click=backup_worlds),
-            ft.FilledButton("📤 Exportar Pack .mcaddon", bgcolor="#10b981", color="#000000", width=340, on_click=export_share_pack),
-            ft.FilledButton(f"🐛 Ver y Copiar Logs ({len(BOOT_ERRORS)} avisos)", bgcolor="#ef4444" if BOOT_ERRORS else "#334155", color="#ffffff", width=340, on_click=open_logs_dialog),
+            ft.FilledButton("💾 Respaldar Todos los Mundos", bgcolor="#2563eb", color="#ffffff", expand=True, on_click=backup_worlds),
+            ft.FilledButton("📤 Exportar Pack .mcaddon", bgcolor="#10b981", color="#000000", expand=True, on_click=export_share_pack),
+            ft.FilledButton(f"🐛 Ver y Copiar Logs ({len(BOOT_ERRORS)} avisos)", bgcolor="#ef4444" if BOOT_ERRORS else "#334155", color="#ffffff", expand=True, on_click=open_logs_dialog),
         ], spacing=8))
     ])
-
-    def toggle_tutorial_banner(_=None):
-        tutorial_banner.visible = not tutorial_banner.visible
-        page.update()
 
     java_hint = ft.Text(
         "Java instala .jar en PojavLauncher (requiere Fabric/Forge y versión compatibles). Bedrock instala packs, mundos y plantillas en su carpeta correspondiente.",
@@ -1737,7 +1934,30 @@ def run_app_ui(page: ft.Page):
 
     bedrock_choice.on_click = lambda e: select_edition("bedrock")
     java_choice.on_click = lambda e: select_edition("java")
+    home_header = ft.Container(
+        bgcolor="#111827",
+        border=ft.Border.all(1, "#164e63"),
+        border_radius=18,
+        padding=14,
+        animate_opacity=ft.Animation(360, ft.AnimationCurve.EASE_OUT),
+        animate_size=ft.Animation(360, ft.AnimationCurve.EASE_OUT),
+        content=ft.Row([
+            ft.Container(
+                width=48,
+                height=48,
+                bgcolor="#082f49",
+                border_radius=14,
+                alignment=ft.Alignment.CENTER,
+                content=ft.Icon(ft.Icons.AUTO_AWESOME, color="#22d3ee", size=28),
+            ),
+            ft.Column([
+                ft.Text("Tu próximo mundo empieza aquí", size=15, weight=ft.FontWeight.BOLD, color="#ffffff"),
+                ft.Text("Explora mods y add-ons de CurseForge para móvil", size=11, color="#94a3b8"),
+            ], spacing=4, expand=True),
+        ], vertical_alignment=ft.CrossAxisAlignment.CENTER, spacing=12),
+    )
     tab0_view = ft.Column([
+        home_header,
         tutorial_banner,
         ft.Row([bedrock_choice, java_choice], spacing=8),
         java_hint,
@@ -1745,8 +1965,52 @@ def run_app_ui(page: ft.Page):
         store_list,
     ], expand=True)
     tab1_view = ft.Column([ft.Row([ft.FilledButton("📂 Importar pack, mundo o plantilla", bgcolor="#10b981", color="#000000", expand=True, on_click=open_file_scanner), ft.IconButton(ft.Icons.REFRESH, icon_color="#38bdf8", on_click=refresh_my_mods)]), mods_list], expand=True)
-    tab2_view = ft.Column([ft.FilledButton("📂 Importar archivo Bedrock", bgcolor="#3b82f6", color="#ffffff", width=400, on_click=open_file_scanner), dl_list], expand=True)
-    switcher = ft.AnimatedSwitcher(content=tab0_view, transition=ft.AnimatedSwitcherTransition.FADE, duration=320, reverse_duration=240, expand=True)
+    tab2_view = ft.Column([ft.FilledButton("📂 Importar archivo Bedrock", bgcolor="#3b82f6", color="#ffffff", expand=True, on_click=open_file_scanner), dl_list], expand=True)
+    loading_tips = [
+        "Preparando tus rutas y preferencias guardadas…",
+        "Las API keys se conservan privadas en este dispositivo.",
+        "Los mods instalados y tus carpetas siguen vinculados a tu configuración.",
+        "Buscando proyectos populares compatibles en CurseForge…",
+        "Casi listo. No cierres la app mientras preparamos tu biblioteca.",
+    ]
+    loading_tip = ft.AnimatedSwitcher(
+        content=ft.Text(loading_tips[0], size=12, color="#cbd5e1", text_align=ft.TextAlign.CENTER),
+        transition=ft.AnimatedSwitcherTransition.FADE,
+        duration=380,
+        reverse_duration=260,
+    )
+    loading_icon = ft.Icon(
+        ft.Icons.AUTO_AWESOME,
+        size=54,
+        color="#22d3ee",
+        animate_rotation=ft.Animation(900, ft.AnimationCurve.EASE_IN_OUT),
+        animate_scale=ft.Animation(700, ft.AnimationCurve.EASE_IN_OUT),
+    )
+    loading_progress = ft.ProgressBar(value=0, color="#22d3ee", bgcolor="#1e293b")
+    loading_status = ft.Text("Cargando MC Studio Ultra · 0%", size=11, color="#94a3b8", text_align=ft.TextAlign.CENTER)
+    loading_view = ft.Container(
+        expand=True,
+        bgcolor="#050508",
+        alignment=ft.Alignment.CENTER,
+        content=ft.Container(
+            width=340,
+            padding=24,
+            border_radius=24,
+            bgcolor="#0f172a",
+            border=ft.Border.all(1, "#164e63"),
+            animate_opacity=ft.Animation(420, ft.AnimationCurve.EASE_OUT),
+            content=ft.Column([
+                loading_icon,
+                ft.Text("MC STUDIO ULTRA", size=20, weight=ft.FontWeight.BOLD, color="#ffffff"),
+                ft.Text("Tu biblioteca de Minecraft para celular", size=11, color="#94a3b8"),
+                loading_progress,
+                loading_status,
+                ft.Container(height=8),
+                loading_tip,
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=12, tight=True),
+        ),
+    )
+    switcher = ft.AnimatedSwitcher(content=loading_view, transition=ft.AnimatedSwitcherTransition.FADE, duration=520, reverse_duration=360, expand=True)
 
     def on_nav_change(e):
         idx = e.control.selected_index
@@ -1767,7 +2031,12 @@ def run_app_ui(page: ft.Page):
         bgcolor="#0f0f17",
         actions=[
             ft.IconButton(ft.Icons.BUG_REPORT, icon_color="#ef4444" if BOOT_ERRORS else "#38bdf8", tooltip="Logs", on_click=open_logs_dialog),
-            ft.IconButton(ft.Icons.VPN_KEY, icon_color="#f97316", tooltip="CF Key", on_click=toggle_tutorial_banner)
+            ft.IconButton(
+                ft.Icons.VPN_KEY,
+                icon_color="#f97316",
+                tooltip=f"Administrar API keys ({len(load_cf_vault()['keys'])})",
+                on_click=open_key_manager,
+            )
         ]
     )
     page.navigation_bar = ft.NavigationBar(
@@ -1782,9 +2051,50 @@ def run_app_ui(page: ft.Page):
             ft.NavigationBarDestination(icon=ft.Icons.BUILD, label=tr("tab_tools")),
         ]
     )
+    page.navigation_bar.visible = False
     page.add(switcher)
     if get_cf_key():
-        search_cf()
+        search_cf(initial=True)
+
+    async def finish_startup():
+        started = time.monotonic()
+        tip_index = -1
+        minimum_seconds = 5
+        maximum_seconds = 35
+        while True:
+            elapsed = time.monotonic() - started
+            tip_position = min(int(elapsed / 1.05), len(loading_tips) - 1)
+            if tip_position != tip_index:
+                tip_index = tip_position
+                loading_tip.content = ft.Text(
+                    loading_tips[tip_index],
+                    size=12,
+                    color="#cbd5e1",
+                    text_align=ft.TextAlign.CENTER,
+                )
+                loading_icon.rotate = 0.18 if tip_index % 2 else -0.18
+                loading_icon.scale = 1.08 if tip_index % 2 else 1.0
+            progress = min(elapsed / minimum_seconds, 1)
+            loading_progress.value = progress
+            if elapsed < minimum_seconds:
+                loading_status.value = f"Cargando MC Studio Ultra · {int(progress * 100)}%"
+            elif not startup_search["complete"]:
+                loading_status.value = "Conectando con CurseForge para preparar los resultados…"
+            else:
+                loading_status.value = "Preferencias y biblioteca listas"
+            page.update()
+            if elapsed >= minimum_seconds and (
+                startup_search["complete"] or elapsed >= maximum_seconds
+            ):
+                break
+            await asyncio.sleep(0.18)
+        if not startup_search["complete"]:
+            notify("La búsqueda tardó más de lo esperado; puedes seguir usando la app y volver a intentar.", "#f59e0b")
+        switcher.content = tab0_view
+        page.navigation_bar.visible = True
+        page.update()
+
+    page.run_task(finish_startup)
 
 def main(page: ft.Page):
     try:
