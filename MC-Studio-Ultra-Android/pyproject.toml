@@ -1,0 +1,20 @@
+[project]
+name = "mc-studio-ultra"
+version = "1.0.0"
+description = "MC Studio Ultra — CurseForge Mod & Addon Manager for Android"
+requires-python = ">=3.9"
+dependencies = ["flet>=0.25.0"]
+
+[tool.flet]
+org = "com.ianoidk68.mcstudioultra"
+product = "MC Studio Ultra"
+company = "ianoidk68-cyber"
+copyright = "2027 MC Studio Ultra"
+
+[tool.flet.android]
+permissions = [
+    "android.permission.INTERNET",
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+    "android.permission.MANAGE_EXTERNAL_STORAGE"
+]
