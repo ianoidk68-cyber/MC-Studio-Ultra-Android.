@@ -23,7 +23,12 @@ jobs:
       - name: Instalar Flet
         run: pip install --upgrade "flet[all]>=0.27.6"
       - name: Compilar APK
-        run: flet build apk --yes --verbose
+        run: |
+          if [ -f "src/main.py" ]; then
+            flet build apk --module-name src.main --yes --verbose
+          else
+            flet build apk --yes --verbose
+          fi
       - name: Subir APK
         uses: actions/upload-artifact@v4
         with:
