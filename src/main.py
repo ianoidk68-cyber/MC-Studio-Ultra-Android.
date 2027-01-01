@@ -1,4 +1,4 @@
-import os, re, sys, json, time, shutil, zipfile, datetime, traceback, threading, urllib.request, urllib.parse
+import os, re, sys, json, time, shutil, zipfile, datetime, traceback, urllib.request, urllib.parse, tempfile, stat, asyncio, filecmp
 import flet as ft
 
 SYS_LANG = "en" if str(os.environ.get("LANG", "es")).lower().startswith("en") else "es"
@@ -24,14 +24,33 @@ SAFE_HOME = os.path.expanduser("~") if os.path.expanduser("~") not in ("", "/") 
 BASE = os.path.join(SAFE_HOME, "MC_Studio_Ultra")
 PUBLIC_DL = "/storage/emulated/0/Download"
 PUBLIC_STUDIO = "/storage/emulated/0/Download/MC_Studio_Ultra"
-GAME = "/storage/emulated/0/Android/data/com.mojang.minecraftpe/files/games/com.mojang"
-if not os.path.isdir(GAME) and os.path.isdir("/storage/emulated/0/games/com.mojang"):
-    GAME = "/storage/emulated/0/games/com.mojang"
+BEDROCK_GAME_CANDIDATES = [
+    "/storage/emulated/0/Android/data/com.mojang.minecraftpe/files/games/com.mojang",
+    "/storage/emulated/0/games/com.mojang",
+]
+GAME = next((path for path in BEDROCK_GAME_CANDIDATES if os.path.isdir(path)), BEDROCK_GAME_CANDIDATES[0])
+JAVA_GAME_CANDIDATES = [
+    "/storage/emulated/0/Android/data/net.kdt.pojavlaunch/files/.minecraft",
+    "/storage/emulated/0/Android/data/net.kdt.pojavlaunch.debug/files/.minecraft",
+    os.path.join(SAFE_HOME, ".minecraft"),
+]
+BEDROCK_PACK_DIRS = {
+    "Resource": "resource_packs",
+    "Behavior": "behavior_packs",
+    "Skin": "skin_packs",
+    "World": "minecraftWorlds",
+    "Template": "world_templates",
+}
 
 DIS = os.path.join(BASE, "Desactivados")
 WBKP = os.path.join(BASE, "Respaldo_Mundos")
 LOG_FILE = os.path.join(BASE, "diagnostic_log.txt")
+JAVA_SETTINGS_FILE = os.path.join(BASE, "java_settings.json")
+GAME_PATHS_FILE = os.path.join(BASE, "game_paths.json")
 BOOT_ERRORS = []
+MAX_ARCHIVE_ENTRIES = 10000
+MAX_EXTRACTED_BYTES = 1024 * 1024 * 1024
+MAX_ARCHIVE_DEPTH = 3
 
 def log_event(msg, is_err=False):
     ts = datetime.datetime.now().strftime("%H:%M:%S")
@@ -45,7 +64,7 @@ def log_event(msg, is_err=False):
     except Exception:
         pass
 
-for d in [BASE, DIS + "/resource_packs", DIS + "/behavior_packs", WBKP]:
+for d in [BASE, *(os.path.join(DIS, folder) for folder in BEDROCK_PACK_DIRS.values()), WBKP]:
     try:
         os.makedirs(d, exist_ok=True)
     except Exception as ex:
@@ -63,7 +82,15 @@ def load_cf_vault():
         try:
             data = json.loads(open(vp, "r", encoding="utf-8").read())
             if isinstance(data, dict) and isinstance(data.get("keys"), list):
-                vault = data
+                vault = {
+                    "active_id": str(data.get("active_id", "")),
+                    "keys": [
+                        key for key in data["keys"]
+                        if isinstance(key, dict)
+                        and isinstance(key.get("id"), str)
+                        and isinstance(key.get("key"), str)
+                    ],
+                }
         except Exception as ex:
             log_event(f"Error leyendo bóveda: {ex}", is_err=True)
     return vault
@@ -71,9 +98,12 @@ def load_cf_vault():
 def save_cf_vault(vault):
     vp = os.path.join(BASE, "cf_keys_vault.json")
     try:
-        open(vp, "w", encoding="utf-8").write(json.dumps(vault, ensure_ascii=False, indent=2))
+        with open(vp, "w", encoding="utf-8") as fp:
+            json.dump(vault, fp, ensure_ascii=False, indent=2)
+        return True
     except Exception as ex:
         log_event(f"Error guardando bóveda: {ex}", is_err=True)
+        return False
 
 def get_cf_key():
     v = load_cf_vault()
@@ -83,61 +113,290 @@ def get_cf_key():
 def cf_headers():
     return {"User-Agent": "MCStudioUltraAndroid/1.0", "Accept": "application/json", "x-api-key": get_cf_key()}
 
-def install_pack_to_folders(archive_path):
+def is_bedrock_game_dir(path):
+    if not isinstance(path, str) or not path or not os.path.isdir(path):
+        return False
+    expected = ("resource_packs", "behavior_packs", "minecraftWorlds", "minecraftpe", "skin_packs", "world_templates")
+    return any(
+        os.path.isdir(os.path.join(path, folder)) for folder in expected
+    )
+
+def is_bedrock_target_dir(path):
+    return bool(
+        isinstance(path, str)
+        and os.path.isdir(path)
+        and (
+            os.path.basename(os.path.normpath(path)).lower() == "com.mojang"
+            or is_bedrock_game_dir(path)
+        )
+    )
+
+def detect_bedrock_game_dir():
+    return next((path for path in BEDROCK_GAME_CANDIDATES if is_bedrock_game_dir(path)), "")
+
+def is_java_game_dir(path):
+    return bool(
+        isinstance(path, str)
+        and os.path.isdir(path)
+        and (
+            os.path.basename(os.path.normpath(path)).lower() == ".minecraft"
+            or os.path.isdir(os.path.join(path, "versions"))
+        )
+    )
+
+def detect_java_game_dir():
+    return next((path for path in JAVA_GAME_CANDIDATES if is_java_game_dir(path)), "")
+
+def default_java_game_dir():
+    return detect_java_game_dir() or JAVA_GAME_CANDIDATES[0]
+
+def load_java_game_dir():
+    try:
+        with open(JAVA_SETTINGS_FILE, "r", encoding="utf-8") as fp:
+            path = json.load(fp).get("minecraft_dir", "")
+        if isinstance(path, str) and path.strip():
+            return os.path.abspath(os.path.expanduser(path.strip()))
+    except FileNotFoundError:
+        pass
+    except Exception as ex:
+        log_event(f"Error leyendo la ruta de PojavLauncher: {ex}", is_err=True)
+    return default_java_game_dir()
+
+def load_game_paths():
+    paths = {
+        "bedrock": detect_bedrock_game_dir() or GAME,
+        "java": default_java_game_dir(),
+        "downloads": PUBLIC_STUDIO,
+        "bedrock_confirmed": False,
+    }
+    try:
+        with open(GAME_PATHS_FILE, "r", encoding="utf-8") as fp:
+            configured = json.load(fp)
+        if isinstance(configured, dict):
+            for key in paths:
+                value = configured.get(key)
+                if key == "bedrock_confirmed" and isinstance(value, bool):
+                    paths[key] = value
+                elif isinstance(value, str) and value.strip():
+                    paths[key] = os.path.abspath(os.path.expanduser(value.strip()))
+    except FileNotFoundError:
+        legacy_java_path = load_java_game_dir()
+        if legacy_java_path:
+            paths["java"] = legacy_java_path
+    except Exception as ex:
+        log_event(f"Error leyendo rutas del juego: {ex}", is_err=True)
+    return paths
+
+def save_game_paths(paths):
+    tmp_path = ""
+    try:
+        os.makedirs(BASE, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix="game_paths_", dir=BASE)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(paths, fp, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, GAME_PATHS_FILE)
+        return True
+    except Exception as ex:
+        log_event(f"Error guardando rutas del juego: {ex}", is_err=True)
+        return False
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+def safe_extract_archive(archive_path, output_dir, budget=None, depth=0):
+    if depth > MAX_ARCHIVE_DEPTH:
+        raise ValueError("El paquete contiene demasiados archivos comprimidos anidados.")
+    if budget is None:
+        budget = {"entries": 0, "bytes": 0}
+    root = os.path.realpath(output_dir)
+    os.makedirs(root, exist_ok=True)
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        for info in zf.infolist():
+            budget["entries"] += 1
+            if budget["entries"] > MAX_ARCHIVE_ENTRIES:
+                raise ValueError("El paquete contiene demasiados archivos.")
+            name = info.filename.replace("\\", "/")
+            parts = name.split("/")
+            if name.startswith("/") or any(part == ".." for part in parts) or (parts and ":" in parts[0]):
+                raise ValueError("El paquete contiene una ruta no permitida.")
+            if not name or any(part == "." for part in parts) or any(part == "" for part in parts[:-1]):
+                raise ValueError("El paquete contiene una ruta inválida.")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise ValueError("El paquete contiene enlaces simbólicos no permitidos.")
+            target = os.path.realpath(os.path.join(root, *parts))
+            if os.path.commonpath((root, target)) != root:
+                raise ValueError("El paquete intenta escribir fuera de su carpeta.")
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(info, "r") as source, open(target, "wb") as dest:
+                while True:
+                    remaining = MAX_EXTRACTED_BYTES - budget["bytes"]
+                    chunk = source.read(min(65536, remaining + 1))
+                    if not chunk:
+                        break
+                    if len(chunk) > remaining:
+                        raise ValueError("El paquete supera el límite de extracción de 1 GB.")
+                    dest.write(chunk)
+                    budget["bytes"] += len(chunk)
+    nested_archives = []
+    for root_dir, _, files in os.walk(root):
+        nested_archives.extend(
+            os.path.join(root_dir, name)
+            for name in files
+            if name.lower().endswith((".mcpack", ".mcaddon", ".mcworld", ".mctemplate", ".zip"))
+        )
+    for nested_path in nested_archives:
+        if not zipfile.is_zipfile(nested_path):
+            continue
+        unpacked_dir = nested_path + "_unpacked"
+        safe_extract_archive(nested_path, unpacked_dir, budget, depth + 1)
+        os.remove(nested_path)
+
+def safe_pack_name(name):
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name)).strip(" .")
+    return cleaned[:80] or "Minecraft_Pack"
+
+def install_pack_to_folders(archive_path, game_dir=None):
     if not zipfile.is_zipfile(archive_path):
         raise Exception("El archivo no es un .mcpack/.mcaddon válido.")
-    rp_dir, bp_dir = os.path.join(GAME, "resource_packs"), os.path.join(GAME, "behavior_packs")
-    os.makedirs(rp_dir, exist_ok=True)
-    os.makedirs(bp_dir, exist_ok=True)
-    tmp_dir = os.path.join(BASE, f"_tmp_ext_{int(time.time()*1000)}")
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    os.makedirs(tmp_dir, exist_ok=True)
+    game_dir = game_dir or GAME
+    tmp_dir = tempfile.mkdtemp(prefix="_tmp_ext_", dir=BASE)
+    installed_paths = []
+    try:
+        safe_extract_archive(archive_path, tmp_dir)
+        plans = []
+        for root_dir, _, files in os.walk(tmp_dir):
+            if "manifest.json" not in files:
+                continue
+            manifest_path = os.path.join(root_dir, "manifest.json")
+            with open(manifest_path, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            modules = data.get("modules")
+            if not isinstance(modules, list) or not modules:
+                raise ValueError(f"Manifest sin módulos válidos: {manifest_path}")
+            types = {str(module.get("type", "")).lower() for module in modules if isinstance(module, dict)}
+            if types.intersection({"data", "script"}):
+                dst_base = os.path.join(game_dir, "behavior_packs")
+            elif "skin_pack" in types:
+                dst_base = os.path.join(game_dir, "skin_packs")
+            elif "world_template" in types:
+                dst_base = os.path.join(game_dir, "world_templates")
+            elif "resources" in types:
+                dst_base = os.path.join(game_dir, "resource_packs")
+            else:
+                raise ValueError(f"Tipo de pack desconocido en {manifest_path}")
+            header = data.get("header", {})
+            display_name = header.get("name") if isinstance(header, dict) else None
+            if isinstance(display_name, dict):
+                display_name = next(iter(display_name.values()), None)
+            plans.append((root_dir, dst_base, safe_pack_name(display_name or os.path.basename(root_dir))))
+        if not plans:
+            raise ValueError("No se encontró un manifest.json válido dentro del paquete.")
+        for source_dir, dst_base, base_name in plans:
+            os.makedirs(dst_base, exist_ok=True)
+            dst_path = os.path.join(dst_base, base_name)
+            suffix = 2
+            while os.path.exists(dst_path):
+                dst_path = os.path.join(dst_base, f"{base_name} ({suffix})")
+                suffix += 1
+            shutil.copytree(source_dir, dst_path)
+            installed_paths.append(dst_path)
+        return len(installed_paths)
+    except Exception:
+        for path in installed_paths:
+            shutil.rmtree(path, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    def _unpack(zp, out_d):
-        with zipfile.ZipFile(zp, "r") as zf:
-            zf.extractall(out_d)
-        for r, _, fs in os.walk(out_d):
-            for f in fs:
-                if f.lower().endswith((".mcpack", ".mcaddon", ".zip")):
-                    sub_p = os.path.join(r, f)
-                    sub_out = sub_p + "_dir"
-                    os.makedirs(sub_out, exist_ok=True)
-                    _unpack(sub_p, sub_out)
-                    os.remove(sub_p)
+def install_java_mod(file_path, minecraft_dir):
+    if not file_path.lower().endswith(".jar"):
+        raise ValueError("Para Minecraft Java se requiere un mod .jar.")
+    if not os.path.isdir(minecraft_dir):
+        raise ValueError("No se encontró la carpeta .minecraft de PojavLauncher. Configúrala en Herramientas.")
+    mods_dir = os.path.join(minecraft_dir, "mods")
+    os.makedirs(mods_dir, exist_ok=True)
+    file_name = os.path.basename(file_path)
+    destination = os.path.join(mods_dir, file_name)
+    if os.path.exists(destination):
+        if os.path.getsize(destination) == os.path.getsize(file_path) and filecmp.cmp(destination, file_path, shallow=False):
+            return destination
+        raise FileExistsError(f"Ya existe {file_name} en mods/. No se sobrescribió.")
+    shutil.copy2(file_path, destination)
+    return destination
 
-    _unpack(archive_path, tmp_dir)
-    installed = 0
-    for r, _, fs in os.walk(tmp_dir):
-        if "manifest.json" in fs:
-            mp = os.path.join(r, "manifest.json")
-            ptype = "resources"
-            try:
-                raw = open(mp, "r", encoding="utf-8", errors="ignore").read()
-                clean = re.sub(r"/\*.*?\*/|(?<!:)//.*", "", raw, flags=re.S)
-                data = json.loads(clean, strict=False)
-                if any(m.get("type") in ("data", "script") for m in data.get("modules", [])):
-                    ptype = "data"
-            except Exception:
-                pass
-            dst_base = bp_dir if ptype == "data" else rp_dir
-            fname = os.path.basename(r)
-            if fname.startswith("_tmp_ext_") or fname.endswith("_dir"):
-                fname = os.path.splitext(os.path.basename(archive_path))[0] + f"_{installed+1}"
-            dst_path = os.path.join(dst_base, fname)
-            shutil.rmtree(dst_path, ignore_errors=True)
-            shutil.copytree(r, dst_path)
-            installed += 1
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    if installed == 0:
-        raise Exception("No se encontró manifest.json dentro del paquete.")
-    return installed
+def install_world_archive(archive_path, game_dir, template=False):
+    if not zipfile.is_zipfile(archive_path):
+        raise ValueError("El archivo de mundo no es un ZIP válido.")
+    tmp_dir = tempfile.mkdtemp(prefix="_tmp_world_", dir=BASE)
+    installed_path = None
+    try:
+        safe_extract_archive(archive_path, tmp_dir)
+        marker_names = {"world_template.json", "level.dat"} if template else {"level.dat"}
+        candidates = []
+        for root_dir, _, files in os.walk(tmp_dir):
+            if marker_names.intersection(files):
+                candidates.append(root_dir)
+        if not candidates:
+            kind = "plantilla" if template else "mundo"
+            raise ValueError(f"No se encontró la estructura de un {kind} Bedrock en el archivo.")
+        source_dir = min(candidates, key=lambda path: path.count(os.sep))
+        target_dir = os.path.join(game_dir, "world_templates" if template else "minecraftWorlds")
+        os.makedirs(target_dir, exist_ok=True)
+        name = safe_pack_name(os.path.splitext(os.path.basename(archive_path))[0])
+        installed_path = os.path.join(target_dir, name)
+        suffix = 2
+        while os.path.exists(installed_path):
+            installed_path = os.path.join(target_dir, f"{name} ({suffix})")
+            suffix += 1
+        shutil.copytree(source_dir, installed_path)
+        return 1, "plantilla" if template else "mundo"
+    except Exception:
+        if installed_path and os.path.exists(installed_path):
+            shutil.rmtree(installed_path, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+def install_bedrock_file(archive_path, game_dir=None):
+    game_dir = game_dir or GAME
+    extension = os.path.splitext(archive_path)[1].lower()
+    if extension == ".mcworld":
+        return install_world_archive(archive_path, game_dir)
+    if extension == ".mctemplate":
+        try:
+            return install_pack_to_folders(archive_path, game_dir), "pack"
+        except ValueError as ex:
+            if "No se encontró un manifest.json válido" not in str(ex):
+                raise
+            return install_world_archive(archive_path, game_dir, template=True)
+    if extension in {".mcpack", ".mcaddon", ".zip"}:
+        return install_pack_to_folders(archive_path, game_dir), "pack"
+    raise ValueError(f"Formato Bedrock no compatible: {extension or 'sin extensión'}.")
+
 def run_app_ui(page: ft.Page):
+    global GAME
     page.title = "MC Studio Ultra — Android"
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = "#050508"
     page.padding = 12
     lang = SYS_LANG
+    configured_paths = load_game_paths()
+    GAME = configured_paths["bedrock"]
     dl_pending, dl_recent = [], []
+    edition = {"value": "bedrock"}
+    java_game_dir = {"value": configured_paths["java"]}
+    download_directory = {"value": configured_paths["downloads"]}
+    game_path_fields = {}
+    search_generation = {"value": 0}
+    folder_picker = ft.FilePicker()
+    try:
+        if hasattr(page, "services") and folder_picker not in page.services:
+            page.services.append(folder_picker)
+    except Exception as ex:
+        log_event(f"No se pudo registrar el selector de carpetas: {ex}", is_err=True)
 
     def tr(k):
         return I18N.get(lang, I18N["es"]).get(k, k)
@@ -168,6 +427,113 @@ def run_app_ui(page: ft.Page):
                 page.update()
         except Exception as ex:
             log_event(f"Error abriendo diálogo: {ex}", is_err=True)
+
+    def persist_game_paths():
+        paths = {
+            "bedrock": GAME,
+            "java": java_game_dir["value"],
+            "downloads": download_directory["value"],
+            "bedrock_confirmed": configured_paths["bedrock_confirmed"],
+        }
+        if not save_game_paths(paths):
+            notify("No se pudieron guardar las rutas. Revisa el almacenamiento y los logs.", "#ef4444")
+            return False
+        configured_paths.update(paths)
+        return True
+
+    def set_game_path(kind, path):
+        global GAME
+        path = os.path.abspath(os.path.expanduser(path.strip()))
+        if kind == "bedrock":
+            if not is_bedrock_target_dir(path):
+                notify("Selecciona la carpeta com.mojang de Minecraft Bedrock.", "#ef4444")
+                return False
+            GAME = path
+            configured_paths["bedrock_confirmed"] = True
+        elif kind == "java":
+            if not is_java_game_dir(path):
+                notify("Selecciona la carpeta .minecraft de PojavLauncher.", "#ef4444")
+                return False
+            java_game_dir["value"] = path
+        elif kind == "downloads":
+            if not os.path.isdir(path):
+                notify("Selecciona una carpeta de descargas existente.", "#ef4444")
+                return False
+            download_directory["value"] = path
+        else:
+            raise ValueError(f"Tipo de ruta desconocido: {kind}")
+        if not persist_game_paths():
+            return False
+        if kind in game_path_fields:
+            game_path_fields[kind].value = path
+        page.update()
+        if kind == "bedrock" and not is_bedrock_game_dir(path):
+            notify("Ruta guardada como destino; no se detectaron datos de Bedrock. El juego debe usar esta carpeta para ver lo instalado.", "#f59e0b")
+        else:
+            notify("✅ Carpeta guardada.", "#10b981")
+        return True
+
+    async def pick_game_path(kind, mod_item=None, after_select=None):
+        initial = {
+            "bedrock": GAME,
+            "java": java_game_dir["value"],
+            "downloads": download_directory["value"],
+        }[kind]
+        try:
+            selected = await folder_picker.get_directory_path(
+                dialog_title={
+                    "bedrock": "Elige la carpeta com.mojang de Bedrock",
+                    "java": "Elige la carpeta .minecraft de PojavLauncher",
+                    "downloads": "Elige dónde guardar las descargas",
+                }[kind],
+                initial_directory=initial if os.path.isdir(initial) else None,
+            )
+        except Exception as ex:
+            log_event(f"Error seleccionando carpeta {kind}: {ex}", is_err=True)
+            notify(f"No se pudo abrir el selector: {str(ex)[:65]}", "#ef4444")
+            return
+        if not selected:
+            return
+        if set_game_path(kind, selected) and (mod_item or after_select):
+            if kind != "bedrock" or bedrock_install_target_ready():
+                if after_select:
+                    after_select()
+                elif mod_item:
+                    start_download(mod_item, install_mod=True)
+
+    def browse_game_path(kind, mod_item=None):
+        page.run_task(pick_game_path, kind, mod_item)
+
+    def save_path_from_field(kind):
+        field = game_path_fields.get(kind)
+        if field is None or not (field.value or "").strip():
+            notify("Selecciona una carpeta válida primero.", "#f59e0b")
+            return
+        set_game_path(kind, field.value)
+
+    def bedrock_install_target_ready():
+        return is_bedrock_game_dir(GAME) or (
+            configured_paths["bedrock_confirmed"] and is_bedrock_target_dir(GAME)
+        )
+
+    def detect_game_paths(_=None):
+        global GAME
+        found = False
+        bedrock_path = detect_bedrock_game_dir()
+        java_path = detect_java_game_dir()
+        if bedrock_path:
+            GAME = bedrock_path
+            game_path_fields["bedrock"].value = bedrock_path
+            found = True
+        if java_path:
+            java_game_dir["value"] = java_path
+            game_path_fields["java"].value = java_path
+            found = True
+        if found and persist_game_paths():
+            page.update()
+            notify("✅ Carpetas detectadas y guardadas.", "#10b981")
+        elif not found:
+            notify("No se detectaron juegos. Usa Seleccionar carpeta para elegirlas manualmente.", "#f59e0b")
 
     url_launcher = ft.UrlLauncher()
 
@@ -208,7 +574,7 @@ def run_app_ui(page: ft.Page):
         except Exception as ex:
             log_event(f"No se pudo copiar a Download/MC_Studio_Ultra: {ex}", is_err=True)
         launch_url(
-            f"file://{target_p}",
+            f"file://{urllib.request.pathname2url(target_p)}",
             f"Guardado en Download/MC_Studio_Ultra: {os.path.basename(target_p)}",
         )
         notify("🎮 Abriendo paquete con Minecraft...", "#38bdf8")
@@ -216,30 +582,24 @@ def run_app_ui(page: ft.Page):
     # Escaner nativo de archivos .mcpack / .mcaddon en Download y carpeta interna (sin plugins externos)
     def open_file_scanner(_=None):
         found_files = []
-        for folder in [PUBLIC_DL, PUBLIC_STUDIO, BASE]:
+        for folder in dict.fromkeys([download_directory["value"], PUBLIC_DL, PUBLIC_STUDIO, BASE]):
             if os.path.isdir(folder):
                 try:
                     for fn in sorted(os.listdir(folder)):
-                        if fn.lower().endswith((".mcpack", ".mcaddon", ".zip")):
+                        if fn.lower().endswith((".mcpack", ".mcaddon", ".mcworld", ".mctemplate", ".zip")):
                             found_files.append(os.path.join(folder, fn))
                 except Exception as ex:
                     log_event(f"Sin lectura en {folder}: {ex}", is_err=True)
 
         items_col = ft.Column(spacing=8, scroll=ft.ScrollMode.ADAPTIVE, height=280)
         if not found_files:
-            items_col.controls.append(ft.Text("No se encontraron archivos .mcpack o .mcaddon en Download/.\nDescarga uno desde CurseForge o guarda tu archivo en la carpeta Download del teléfono.", size=12, color="#94a3b8"))
+            items_col.controls.append(ft.Text("No se encontraron .mcpack, .mcaddon, .mcworld o .mctemplate.\nDescarga desde CurseForge o selecciona una carpeta de descargas en Herramientas.", size=12, color="#94a3b8"))
         else:
             for fp in found_files[:30]:
                 bn = os.path.basename(fp)
                 def _inst_auto(e, p=fp):
-                    try:
-                        cnt = install_pack_to_folders(p)
-                        dl_recent.insert(0, {"title": os.path.basename(p), "path": p, "status": f"✅ {cnt} pack(s) instalados"})
-                        refresh_my_mods(); refresh_dl_tab(); close_modal(dlg_scan)
-                        notify(f"✅ Instalado ({cnt} pack/s)", "#10b981")
-                    except Exception as err:
-                        log_event(f"Fallo auto-install ({err}), abriendo en MC...", is_err=True)
-                        close_modal(dlg_scan); open_with_minecraft(p)
+                    close_modal(dlg_scan)
+                    install_local_bedrock_file(p)
 
                 items_col.controls.append(ft.Container(
                     bgcolor="#181828", border_radius=12, padding=10,
@@ -255,7 +615,7 @@ def run_app_ui(page: ft.Page):
         dlg_scan = ft.AlertDialog(
             modal=True,
             bgcolor="#11111a",
-            title=ft.Text(f"📂 Archivos encontrados ({len(found_files)})", color="#38bdf8", weight=ft.FontWeight.BOLD, size=15),
+            title=ft.Text(f"📂 Paquetes encontrados ({len(found_files)})", color="#38bdf8", weight=ft.FontWeight.BOLD, size=15),
             content=ft.Container(width=330, content=items_col),
             actions=[ft.TextButton("Cerrar", on_click=lambda e: close_modal(dlg_scan))]
         )
@@ -273,7 +633,9 @@ def run_app_ui(page: ft.Page):
         nid = f"k_{int(time.time()*1000)}"
         v["keys"].append({"id": nid, "name": "Key Android", "key": kv})
         v["active_id"] = nid
-        save_cf_vault(v)
+        if not save_cf_vault(v):
+            notify("No se pudo guardar la API Key. Revisa el almacenamiento y los logs.", "#ef4444")
+            return
         tutorial_banner.visible = False
         page.update()
         notify("✅ API Key guardada en tu teléfono", "#10b981")
@@ -282,7 +644,7 @@ def run_app_ui(page: ft.Page):
     tutorial_banner = ft.Container(
         visible=not bool(get_cf_key()),
         bgcolor="#161624",
-        border=ft.border.all(1, "#f97316"),
+        border=ft.Border.all(1, "#f97316"),
         border_radius=16,
         padding=12,
         content=ft.Column([
@@ -300,44 +662,216 @@ def run_app_ui(page: ft.Page):
     store_list = ft.Column(spacing=10, scroll=ft.ScrollMode.ADAPTIVE, expand=True)
     search_box = ft.TextField(hint_text=tr("search"), bgcolor="#12121c", border_color="#f97316", border_radius=14, expand=True)
 
-    def start_download(mod_item, open_in_mc=False):
-        dl_pending.append({"title": mod_item["title"], "mode": "Minecraft" if open_in_mc else "Auto"})
+    def download_mod_file(mod_item, game_edition, target_dir, private_fallback=False):
+        response = urllib.request.urlopen(
+            urllib.request.Request(
+                f"{CF_API}/mods/{mod_item['id']}/files?pageSize=50&index=0",
+                headers=cf_headers(),
+            ),
+            timeout=20,
+        )
+        with response:
+            files = json.loads(response.read().decode("utf-8")).get("data", [])
+        valid_extensions = (".jar",) if game_edition == "java" else (
+            ".mcaddon", ".mcpack", ".mcworld", ".mctemplate", ".zip"
+        )
+        candidates = [
+            item for item in files
+            if isinstance(item.get("fileName"), str)
+            and item["fileName"].lower().endswith(valid_extensions)
+        ]
+        if not candidates:
+            expected = ".jar" if game_edition == "java" else ".mcpack/.mcaddon/.mcworld/.mctemplate"
+            raise ValueError(f"CurseForge no ofrece un archivo compatible ({expected}).")
+        file_info = candidates[0]
+        file_name = os.path.basename(file_info["fileName"])
+        url = file_info.get("downloadUrl")
+        if not url:
+            file_id = str(file_info.get("id", ""))
+            if not file_id.isdigit() or len(file_id) < 5:
+                raise ValueError("CurseForge no proporcionó un enlace de descarga válido.")
+            url = f"{CF_CDN}/{file_id[:4]}/{int(file_id[4:])}/{urllib.parse.quote(file_name)}"
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            probe_fd, probe_path = tempfile.mkstemp(prefix=".mcstudio_write_test_", dir=target_dir)
+            os.close(probe_fd)
+            os.remove(probe_path)
+        except OSError as ex:
+            if not private_fallback:
+                raise OSError(f"No se puede escribir en la carpeta de descargas: {ex}") from ex
+            log_event(f"Sin permiso en {target_dir}; usando almacenamiento interno para la instalación: {ex}")
+            target_dir = BASE
+            os.makedirs(target_dir, exist_ok=True)
+        base_name = safe_pack_name(file_name)
+        out_file = os.path.join(target_dir, base_name)
+        stem, extension = os.path.splitext(base_name)
+        suffix = 2
+        while os.path.exists(out_file):
+            out_file = os.path.join(target_dir, f"{stem} ({suffix}){extension}")
+            suffix += 1
+        try:
+            response = urllib.request.urlopen(
+                urllib.request.Request(url, headers={"User-Agent": "MCStudioUltraAndroid/1.0"}),
+                timeout=45,
+            )
+            size = 0
+            with response, open(out_file, "wb") as fp:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_EXTRACTED_BYTES:
+                        raise ValueError("El archivo descargado supera el límite de 1 GB.")
+                    fp.write(chunk)
+            if size == 0:
+                raise ValueError("CurseForge devolvió un archivo vacío.")
+            if not zipfile.is_zipfile(out_file):
+                raise ValueError("El archivo descargado no es un JAR/ZIP válido.")
+            return out_file
+        except Exception:
+            if os.path.exists(out_file):
+                os.remove(out_file)
+            raise
+
+    async def download_worker(job_id, mod_item, game_edition, open_in_mc, install_mod):
+        out_file = ""
+        try:
+            out_file = await asyncio.to_thread(
+                download_mod_file,
+                mod_item,
+                game_edition,
+                download_directory["value"],
+                install_mod,
+            )
+            used_private_storage = (
+                os.path.abspath(os.path.dirname(out_file)) == os.path.abspath(BASE)
+                and os.path.abspath(download_directory["value"]) != os.path.abspath(BASE)
+            )
+            if game_edition == "java":
+                if install_mod:
+                    install_java_mod(out_file, java_game_dir["value"])
+                    status = "✅ Instalado en PojavLauncher (requiere loader/versión compatible)"
+                    notify(f"✅ Mod Java instalado: {mod_item['title']}", "#10b981")
+                else:
+                    status = "📥 .jar guardado; no se instaló en PojavLauncher"
+                    notify(f"📥 Mod Java descargado: {mod_item['title']}", "#38bdf8")
+            elif open_in_mc:
+                status = "📥 Descargado; enviado a Minecraft para importarlo"
+                open_with_minecraft(out_file)
+            elif install_mod:
+                count, kind = install_bedrock_file(out_file, GAME)
+                status = f"✅ Instalado ({count} {kind})"
+                refresh_my_mods()
+                notify(f"✅ {kind.capitalize()} instalado: {mod_item['title']}", "#10b981")
+            else:
+                status = "📥 Descargado sin instalar"
+                notify(f"📥 Guardado en {download_directory['value']}", "#38bdf8")
+            if used_private_storage:
+                status += " • guardado en almacenamiento interno por falta de permiso en la carpeta elegida"
+                notify("Sin permiso en la carpeta elegida; instalado desde el almacenamiento interno de la app.", "#f59e0b")
+            dl_recent.insert(0, {"title": mod_item["title"], "path": out_file, "status": status, "edition": game_edition})
+        except Exception as ex:
+            log_event(f"Error descargando {mod_item['title']}: {ex}", is_err=True)
+            dl_recent.insert(0, {"title": mod_item["title"], "path": out_file if os.path.isfile(out_file) else "", "status": f"❌ Error: {str(ex)[:80]}", "edition": game_edition})
+            notify(f"❌ {str(ex)[:80]}", "#ef4444")
+        finally:
+            dl_pending[:] = [job for job in dl_pending if job["id"] != job_id]
+            refresh_dl_tab()
+
+    def install_local_bedrock_file(file_path):
+        if not bedrock_install_target_ready():
+            prompt_missing_game_path(None, "bedrock", file_path)
+            return
+        try:
+            count, kind = install_bedrock_file(file_path, GAME)
+            dl_recent.insert(0, {
+                "title": os.path.basename(file_path),
+                "path": file_path,
+                "status": f"✅ Instalado ({count} {kind})",
+                "edition": "bedrock",
+            })
+            refresh_my_mods()
+            refresh_dl_tab()
+            notify(f"✅ {kind.capitalize()} instalado ({count}).", "#10b981")
+        except Exception as ex:
+            log_event(f"Error instalando archivo Bedrock {file_path}: {ex}", is_err=True)
+            notify(f"No se pudo instalar: {str(ex)[:65]}", "#ef4444")
+
+    def install_local_java_file(file_path):
+        if not is_java_game_dir(java_game_dir["value"]):
+            prompt_missing_game_path(None, "java", file_path)
+            return
+        try:
+            install_java_mod(file_path, java_game_dir["value"])
+            for entry in dl_recent:
+                if entry.get("path") == file_path:
+                    entry["status"] = "✅ Instalado en PojavLauncher (requiere loader/versión compatible)"
+                    break
+            refresh_my_mods()
+            refresh_dl_tab()
+            notify("✅ Mod Java instalado en PojavLauncher.", "#10b981")
+        except Exception as ex:
+            log_event(f"Error instalando mod Java {file_path}: {ex}", is_err=True)
+            notify(f"No se pudo instalar: {str(ex)[:65]}", "#ef4444")
+
+    def prompt_missing_game_path(mod_item, game_edition, local_file=None):
+        display_name = "PojavLauncher" if game_edition == "java" else "Minecraft Bedrock"
+        local_bedrock = local_file and game_edition == "bedrock"
+        download_only_label = "Abrir con Minecraft" if local_bedrock else "Descargar sin instalar"
+        if local_bedrock:
+            on_download_only = lambda e: (close_modal(dlg), open_with_minecraft(local_file))
+        elif local_file:
+            on_download_only = lambda e: close_modal(dlg)
+        else:
+            on_download_only = lambda e: (close_modal(dlg), start_download(mod_item, install_mod=False))
+        if local_file and game_edition == "java":
+            dialog_message = f"Selecciona la carpeta .minecraft de PojavLauncher para instalar {os.path.basename(local_file)}."
+        elif local_bedrock:
+            dialog_message = "Puedes seleccionar la carpeta de Bedrock para instalarlo o abrirlo con Minecraft para importarlo."
+        else:
+            dialog_message = "Configura la carpeta del juego para instalar automáticamente. También puedes descargar el archivo sin instalarlo."
+        after_select = (
+            (lambda: install_local_java_file(local_file))
+            if local_file and game_edition == "java"
+            else (lambda: install_local_bedrock_file(local_file)) if local_file else None
+        )
+        dialog_actions = [ft.TextButton("Cancelar", on_click=lambda e: close_modal(dlg))]
+        if mod_item or local_bedrock:
+            dialog_actions.append(ft.TextButton(download_only_label, on_click=on_download_only))
+        dialog_actions.append(
+            ft.FilledButton(
+                "Elegir carpeta",
+                bgcolor="#2563eb",
+                color="#ffffff",
+                on_click=lambda e: (
+                    close_modal(dlg),
+                    page.run_task(pick_game_path, game_edition, mod_item, after_select),
+                ),
+            )
+        )
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text(f"No se encontró {display_name}"),
+            content=ft.Text(dialog_message),
+            actions=dialog_actions,
+        )
+        show_modal(dlg)
+
+    def start_download(mod_item, open_in_mc=False, install_mod=True):
+        game_edition = mod_item.get("edition", edition["value"])
+        if install_mod and not open_in_mc and (
+            (game_edition == "java" and not is_java_game_dir(java_game_dir["value"]))
+            or (game_edition == "bedrock" and not bedrock_install_target_ready())
+        ):
+            prompt_missing_game_path(mod_item, game_edition)
+            return
+        job_id = f"{time.time_ns()}_{len(dl_pending)}"
+        mode = ("Instalar Java" if install_mod else "Descargar Java") if game_edition == "java" else ("Minecraft" if open_in_mc else "Auto")
+        dl_pending.append({"id": job_id, "title": mod_item["title"], "mode": mode})
         refresh_dl_tab()
         notify(f"⬇ Descargando {mod_item['title']}...", "#f97316")
-
-        def _worker():
-            try:
-                fls = json.loads(urllib.request.urlopen(urllib.request.Request(f"{CF_API}/mods/{mod_item['id']}/files?pageSize=8", headers=cf_headers()), timeout=12).read().decode()).get("data", [])
-                if not fls:
-                    raise Exception("Sin archivos disponibles.")
-                tg = next((x for x in fls if x.get("fileName", "").lower().endswith((".mcaddon", ".mcpack", ".zip"))), fls[0])
-                fn = tg["fileName"]
-                url = tg.get("downloadUrl") or f"{CF_CDN}/{str(tg['id'])[:4]}/{int(str(tg['id'])[4:])}/{urllib.parse.quote(fn)}"
-                out_file = os.path.join(BASE, fn)
-                req = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=30)
-                with open(out_file, "wb") as fp:
-                    shutil.copyfileobj(req, fp)
-                if dl_pending:
-                    dl_pending.pop(0)
-                if open_in_mc:
-                    dl_recent.insert(0, {"title": mod_item["title"], "path": out_file, "status": "🎮 Listo para abrir en MC"})
-                    refresh_dl_tab()
-                    open_with_minecraft(out_file)
-                else:
-                    cnt = install_pack_to_folders(out_file)
-                    dl_recent.insert(0, {"title": mod_item["title"], "path": out_file, "status": f"✅ Instalado ({cnt} pack/s)"})
-                    refresh_my_mods()
-                    refresh_dl_tab()
-                    notify(f"✅ Instalado: {mod_item['title']}", "#10b981")
-            except Exception as ex:
-                log_event(f"Error descarga {mod_item['title']}: {ex}", is_err=True)
-                if dl_pending:
-                    dl_pending.pop(0)
-                dl_recent.insert(0, {"title": mod_item["title"], "path": "", "status": f"❌ Error: {str(ex)[:30]}"})
-                refresh_dl_tab()
-                notify(f"❌ Error: {str(ex)[:45]}", "#ef4444")
-
-        threading.Thread(target=_worker, daemon=True).start()
+        page.run_task(download_worker, job_id, mod_item, game_edition, open_in_mc, install_mod)
 
     def search_cf(_=None):
         if not get_cf_key():
@@ -345,88 +879,200 @@ def run_app_ui(page: ft.Page):
             page.update()
             notify("Primero guarda tu API Key arriba 👆", "#f59e0b")
             return
-        q = urllib.parse.quote((search_box.value or "").strip())
+        query = (search_box.value or "").strip()
+        if not query:
+            notify("Escribe el nombre del mod o addon que quieres buscar.", "#f59e0b")
+            return
+        search_generation["value"] += 1
+        generation = search_generation["value"]
+        game_edition = edition["value"]
+        game_id = 432 if game_edition == "java" else 78022
+        params = urllib.parse.urlencode({
+            "gameId": game_id,
+            "searchFilter": query,
+            "sortField": 2,
+            "sortOrder": "desc",
+            "pageSize": 20,
+            "index": 0,
+        })
         store_list.controls.clear()
         store_list.controls.append(ft.ProgressBar(color="#f97316"))
         page.update()
 
-        def _fetch():
-            cards = []
+        async def _fetch():
             try:
-                u = f"{CF_API}/mods/search?gameId=78022&searchFilter={q}&sortField=2&sortOrder=desc&pageSize=20"
-                mods = json.loads(urllib.request.urlopen(urllib.request.Request(u, headers=cf_headers()), timeout=12).read().decode()).get("data", [])
+                def request_search():
+                    request = urllib.request.Request(f"{CF_API}/mods/search?{params}", headers=cf_headers())
+                    with urllib.request.urlopen(request, timeout=20) as response:
+                        return json.loads(response.read().decode("utf-8")).get("data", [])
+                mods = await asyncio.to_thread(request_search)
+                if generation != search_generation["value"]:
+                    return
+                cards = []
                 for m in mods:
                     logo = (m.get("logo") or {}).get("thumbnailUrl") or ""
-                    item = {"id": m["id"], "title": m.get("name", "Mod"), "desc": m.get("summary", ""), "pop": m.get("downloadCount", 0)}
+                    downloads = m.get("downloadCount", 0)
+                    if not isinstance(downloads, int):
+                        downloads = 0
+                    item = {
+                        "id": m["id"],
+                        "title": str(m.get("name") or "Mod"),
+                        "desc": str(m.get("summary") or ""),
+                        "pop": downloads,
+                        "edition": game_edition,
+                    }
                     cards.append(ft.Container(
-                        bgcolor="#0f0f17", border=ft.border.all(1, "#1e1e2e"), border_radius=16, padding=12,
+                        bgcolor="#0f0f17", border=ft.Border.all(1, "#1e1e2e"), border_radius=16, padding=12,
                         content=ft.Column([
                             ft.Row([
                                 ft.Image(src=logo, width=54, height=54, border_radius=10) if logo else ft.Icon(ft.Icons.EXTENSION, color="#f97316", size=44),
                                 ft.Column([
                                     ft.Text(item["title"], size=15, weight=ft.FontWeight.BOLD, color="#ffffff"),
-                                    ft.Text(f"Bedrock • ★ {item['pop']:,}", size=11, color="#34d399")
+                                    ft.Text(f"{'Java' if game_edition == 'java' else 'Bedrock'} • ★ {item['pop']:,}", size=11, color="#34d399")
                                 ], expand=True)
                             ]),
                             ft.Text(item["desc"][:110], size=12, color="#94a3b8"),
                             ft.Row([
-                                ft.FilledButton(tr("auto_inst"), bgcolor="#10b981", color="#000000", expand=True, on_click=lambda e, it=item: start_download(it, False)),
-                                ft.FilledButton(tr("open_mc"), bgcolor="#3b82f6", color="#ffffff", expand=True, on_click=lambda e, it=item: start_download(it, True))
+                                ft.FilledButton("⚡ Instalar Java" if game_edition == "java" else tr("auto_inst"), bgcolor="#10b981", color="#000000", expand=True, on_click=lambda e, it=item: start_download(it, False, True)),
+                                ft.FilledButton("📥 Descargar .jar" if game_edition == "java" else tr("open_mc"), bgcolor="#3b82f6", color="#ffffff", expand=True, on_click=lambda e, it=item, java=(game_edition == "java"): start_download(it, not java, not java))
                             ], spacing=8)
                         ], spacing=8)
                     ))
+                if not cards:
+                    cards.append(ft.Text("No se encontraron resultados para esta edición.", color="#94a3b8"))
+                store_list.controls.clear()
+                store_list.controls.extend(cards)
+                page.update()
             except Exception as ex:
+                if generation != search_generation["value"]:
+                    return
                 log_event(f"Error búsqueda CurseForge: {ex}", is_err=True)
-                cards.append(ft.Text(f"Error CurseForge: {ex}", color="#ef4444"))
-            store_list.controls.clear()
-            store_list.controls.extend(cards)
-            page.update()
+                store_list.controls.clear()
+                store_list.controls.append(ft.Text(f"Error CurseForge: {ex}", color="#ef4444"))
+                page.update()
 
-        threading.Thread(target=_fetch, daemon=True).start()
+        page.run_task(_fetch)
     mods_list = ft.Column(spacing=8, scroll=ft.ScrollMode.ADAPTIVE, expand=True)
 
     def toggle_local_mod(name, ptype, active):
-        sub = "resource_packs" if ptype == "Resource" else "behavior_packs"
-        src_p = os.path.join(GAME if active else DIS, sub, name)
-        dst_p = os.path.join(DIS if active else GAME, sub, name)
-        os.makedirs(os.path.dirname(dst_p), exist_ok=True)
-        if os.path.exists(src_p):
+        try:
+            if ptype == "Java":
+                mods_dir = os.path.join(java_game_dir["value"], "mods")
+                src_name = name if active else f"{name}.disabled"
+                dst_name = f"{name}.disabled" if active else name
+                src_p, dst_p = os.path.join(mods_dir, src_name), os.path.join(mods_dir, dst_name)
+            else:
+                sub = BEDROCK_PACK_DIRS[ptype]
+                src_p = os.path.join(GAME if active else DIS, sub, name)
+                dst_p = os.path.join(DIS if active else GAME, sub, name)
+                os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+            if not os.path.exists(src_p):
+                raise FileNotFoundError(f"No se encontró {name}")
+            if os.path.exists(dst_p):
+                raise FileExistsError(f"Ya existe el destino para {name}; no se sobrescribió.")
             shutil.move(src_p, dst_p)
             refresh_my_mods()
             notify(f"{'⏸ Pausado' if active else '▶ Activado'}: {name}", "#f59e0b" if active else "#10b981")
+        except Exception as ex:
+            log_event(f"Error cambiando estado de {ptype} {name}: {ex}", is_err=True)
+            notify(f"No se pudo cambiar el estado: {str(ex)[:65]}", "#ef4444")
 
     def delete_local_mod(name, ptype, active):
-        sub = "resource_packs" if ptype == "Resource" else "behavior_packs"
-        shutil.rmtree(os.path.join(GAME if active else DIS, sub, name), ignore_errors=True)
-        refresh_my_mods()
-        notify(f"🗑 Eliminado: {name}", "#ef4444")
+        try:
+            if ptype == "Java":
+                mods_dir = os.path.join(java_game_dir["value"], "mods")
+                path = os.path.join(mods_dir, name if active else f"{name}.disabled")
+                os.remove(path)
+            else:
+                sub = BEDROCK_PACK_DIRS[ptype]
+                path = os.path.join(GAME if active else DIS, sub, name)
+                shutil.rmtree(path)
+            refresh_my_mods()
+            notify(f"🗑 Eliminado: {name}", "#ef4444")
+        except Exception as ex:
+            log_event(f"Error eliminando {ptype} {name}: {ex}", is_err=True)
+            notify(f"No se pudo eliminar: {str(ex)[:65]}", "#ef4444")
+
+    def confirm_delete_local_mod(name, ptype, active):
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Eliminar mod"),
+            content=ft.Text(f"¿Eliminar permanentemente «{name}»?"),
+            actions=[
+                ft.TextButton("Cancelar", on_click=lambda e: close_modal(dlg)),
+                ft.FilledButton(
+                    "Eliminar",
+                    bgcolor="#ef4444",
+                    color="#ffffff",
+                    on_click=lambda e: (close_modal(dlg), delete_local_mod(name, ptype, active)),
+                ),
+            ],
+        )
+        show_modal(dlg)
 
     def refresh_my_mods(_=None):
         mods_list.controls.clear()
         found = 0
         for active, base_d in [(True, GAME), (False, DIS)]:
-            for ptype, sub in [("Resource", "resource_packs"), ("Behavior", "behavior_packs")]:
+            for ptype, sub in BEDROCK_PACK_DIRS.items():
                 folder = os.path.join(base_d, sub)
                 if not os.path.isdir(folder):
                     continue
-                for item in sorted(os.listdir(folder)):
+                try:
+                    items = sorted(os.listdir(folder))
+                except OSError as ex:
+                    log_event(f"Sin acceso a {folder}: {ex}", is_err=True)
+                    mods_list.controls.append(ft.Text(f"No se pudo leer {folder}: {ex}", color="#ef4444", size=11))
+                    continue
+                for item in items:
                     if not os.path.isdir(os.path.join(folder, item)):
                         continue
                     found += 1
                     mods_list.controls.append(ft.Container(
-                        bgcolor="#0f0f17", border=ft.border.all(1, "#10b981" if active else "#334155"), border_radius=14, padding=10,
+                        bgcolor="#0f0f17", border=ft.Border.all(1, "#10b981" if active else "#334155"), border_radius=14, padding=10,
                         content=ft.Row([
-                            ft.Icon(ft.Icons.EXTENSION if ptype == "Behavior" else ft.Icons.PALETTE, color="#34d399" if active else "#94a3b8", size=28),
+                            ft.Icon(ft.Icons.PALETTE if ptype == "Resource" else ft.Icons.EXTENSION, color="#34d399" if active else "#94a3b8", size=28),
                             ft.Column([
                                 ft.Text(item, size=13, weight=ft.FontWeight.BOLD, color="#ffffff"),
                                 ft.Text(f"{ptype} • {'ACTIVO' if active else 'PAUSADO'}", size=10, color="#34d399" if active else "#fbbf24")
                             ], expand=True),
                             ft.IconButton(ft.Icons.PAUSE_CIRCLE if active else ft.Icons.PLAY_CIRCLE, icon_color="#f59e0b" if active else "#10b981", on_click=lambda e, n=item, t=ptype, a=active: toggle_local_mod(n, t, a)),
-                            ft.IconButton(ft.Icons.DELETE_OUTLINE, icon_color="#ef4444", on_click=lambda e, n=item, t=ptype, a=active: delete_local_mod(n, t, a))
+                            ft.IconButton(ft.Icons.DELETE_OUTLINE, icon_color="#ef4444", on_click=lambda e, n=item, t=ptype, a=active: confirm_delete_local_mod(n, t, a))
                         ])
                     ))
+        java_mods_dir = os.path.join(java_game_dir["value"], "mods")
+        if os.path.isdir(java_mods_dir):
+            try:
+                java_files = sorted(os.listdir(java_mods_dir))
+            except OSError as ex:
+                log_event(f"Sin acceso a mods Java {java_mods_dir}: {ex}", is_err=True)
+                mods_list.controls.append(ft.Text(f"No se pudo leer la carpeta de mods de PojavLauncher: {ex}", color="#ef4444", size=11))
+                java_files = []
+            for filename in java_files:
+                if filename.lower().endswith(".jar"):
+                    active, name = True, filename
+                elif filename.lower().endswith(".jar.disabled"):
+                    active, name = False, filename[:-9]
+                else:
+                    continue
+                found += 1
+                mods_list.controls.append(ft.Container(
+                    bgcolor="#0f0f17",
+                    border=ft.Border.all(1, "#10b981" if active else "#334155"),
+                    border_radius=14,
+                    padding=10,
+                    content=ft.Row([
+                        ft.Icon(ft.Icons.COFFEE, color="#34d399" if active else "#94a3b8", size=28),
+                        ft.Column([
+                            ft.Text(name, size=13, weight=ft.FontWeight.BOLD, color="#ffffff"),
+                            ft.Text(f"Java • PojavLauncher • {'ACTIVO' if active else 'PAUSADO'}", size=10, color="#34d399" if active else "#fbbf24"),
+                        ], expand=True),
+                        ft.IconButton(ft.Icons.PAUSE_CIRCLE if active else ft.Icons.PLAY_CIRCLE, icon_color="#f59e0b" if active else "#10b981", on_click=lambda e, n=name, a=active: toggle_local_mod(n, "Java", a)),
+                        ft.IconButton(ft.Icons.DELETE_OUTLINE, icon_color="#ef4444", on_click=lambda e, n=name, a=active: confirm_delete_local_mod(n, "Java", a)),
+                    ]),
+                ))
         if found == 0:
-            mods_list.controls.append(ft.Text("Sin mods aún. Usa '📂 Buscar .mcpack / .mcaddon' o explora CurseForge.", color="#94a3b8", size=12))
+            mods_list.controls.append(ft.Text("Sin mods aún. Importa paquetes Bedrock o instala mods Java desde CurseForge.", color="#94a3b8", size=12))
         page.update()
 
     dl_list = ft.Column(spacing=8, scroll=ft.ScrollMode.ADAPTIVE, expand=True)
@@ -437,82 +1083,140 @@ def run_app_ui(page: ft.Page):
         if not dl_pending:
             dl_list.controls.append(ft.Text("Sin descargas en cola", size=11, color="#64748b"))
         for it in dl_pending:
-            dl_list.controls.append(ft.Container(bgcolor="#11111a", border_radius=12, padding=10, content=ft.Row([ft.ProgressRing(width=18, height=18, color="#f97316"), ft.Text(f"Descargando: {it['title']}", color="#ffffff", size=12)])))
+            dl_list.controls.append(ft.Container(bgcolor="#11111a", border_radius=12, padding=10, content=ft.Row([ft.ProgressRing(width=18, height=18, color="#f97316"), ft.Text(f"{it['mode']}: {it['title']}", color="#ffffff", size=12)])))
         dl_list.controls.append(ft.Divider(color="#1e1e2e"))
         dl_list.controls.append(ft.Text("✅ DESCARGAS RECIENTES", size=12, weight=ft.FontWeight.BOLD, color="#34d399"))
         if not dl_recent:
             dl_list.controls.append(ft.Text("Sin descargas recientes", size=11, color="#64748b"))
         for it in dl_recent[:20]:
             fp = it.get("path", "")
-            btns = [
-                ft.FilledButton("⚡ Auto", bgcolor="#10b981", color="#000000", on_click=lambda e, p=fp: (install_pack_to_folders(p), refresh_my_mods(), notify("Instalado", "#10b981"))),
-                ft.FilledButton("🎮 Abrir MC", bgcolor="#3b82f6", color="#ffffff", on_click=lambda e, p=fp: open_with_minecraft(p))
-            ] if (fp and os.path.isfile(fp)) else []
+            btns = []
+            if fp and os.path.isfile(fp) and it.get("edition") == "java" and fp.lower().endswith(".jar"):
+                def _install_java_recent(e, p=fp):
+                    install_local_java_file(p)
+                if not it.get("status", "").startswith("✅"):
+                    btns.append(ft.FilledButton("⚡ Instalar en Pojav", bgcolor="#10b981", color="#000000", on_click=_install_java_recent))
+            elif fp and os.path.isfile(fp):
+                def _install_bedrock_recent(e, p=fp):
+                    install_local_bedrock_file(p)
+                btns = [
+                    ft.FilledButton("⚡ Auto", bgcolor="#10b981", color="#000000", on_click=_install_bedrock_recent),
+                    ft.FilledButton("🎮 Abrir MC", bgcolor="#3b82f6", color="#ffffff", on_click=lambda e, p=fp: open_with_minecraft(p)),
+                ]
             dl_list.controls.append(ft.Container(bgcolor="#11111a", border_radius=12, padding=10, content=ft.Column([ft.Text(it["title"], size=13, weight=ft.FontWeight.BOLD, color="#ffffff"), ft.Text(it["status"], size=11, color="#34d399"), ft.Row(btns, spacing=8) if btns else ft.Container()], spacing=6)))
         page.update()
 
+    def update_bedrock_options(updates):
+        if not bedrock_install_target_ready():
+            raise FileNotFoundError("No se detectó una carpeta de datos de Minecraft Bedrock.")
+        options_path = os.path.join(GAME, "minecraftpe", "options.txt")
+        os.makedirs(os.path.dirname(options_path), exist_ok=True)
+        lines = []
+        if os.path.isfile(options_path):
+            with open(options_path, "r", encoding="utf-8", errors="ignore") as fp:
+                lines = fp.readlines()
+            backup_dir = os.path.join(BASE, "Respaldo_opciones")
+            os.makedirs(backup_dir, exist_ok=True)
+            shutil.copy2(options_path, os.path.join(backup_dir, f"options_{time.time_ns()}.txt"))
+        output = []
+        written = set()
+        for line in lines:
+            key = line.partition(":")[0]
+            if key in updates:
+                if key not in written:
+                    output.append(f"{key}:{updates[key]}\n")
+                    written.add(key)
+            else:
+                output.append(line)
+        for key, value in updates.items():
+            if key not in written:
+                output.append(f"{key}:{value}\n")
+        fd, temp_path = tempfile.mkstemp(prefix="options_", dir=os.path.dirname(options_path))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.writelines(output)
+            os.replace(temp_path, options_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
     def apply_chunks(ch):
         try:
-            opt = os.path.join(GAME, "minecraftpe", "options.txt")
-            os.makedirs(os.path.dirname(opt), exist_ok=True)
-            lines = open(opt, "r", errors="ignore").readlines() if os.path.isfile(opt) else []
-            out = [f"gfx_viewdistance:{ch*16}\n" if l.startswith("gfx_viewdistance:") else l for l in lines]
-            if not any(l.startswith("gfx_viewdistance:") for l in out):
-                out.append(f"gfx_viewdistance:{ch*16}\n")
-            open(opt, "w").writelines(out)
-            notify(f"🔭 Renderizado desbloqueado a {ch} chunks", "#38bdf8")
+            update_bedrock_options({"gfx_viewdistance": ch})
+            notify(f"🔭 Distancia configurada a {ch} chunks (el juego puede limitarla).", "#38bdf8")
         except Exception as ex:
             log_event(f"Error editando chunks: {ex}", is_err=True)
-            notify("Sin permiso en Android/data (requiere acceso)", "#ef4444")
+            notify(f"No se pudo actualizar options.txt: {str(ex)[:65]}", "#ef4444")
 
     def boost_fps(_=None):
         try:
-            opt = os.path.join(GAME, "minecraftpe", "options.txt")
-            os.makedirs(os.path.dirname(opt), exist_ok=True)
-            lines = open(opt, "r", errors="ignore").readlines() if os.path.isfile(opt) else []
-            tw = {"gfx_viewdistance:": "gfx_viewdistance:128\n", "gfx_particleviewdistance:": "gfx_particleviewdistance:32\n", "gfx_vsync:": "gfx_vsync:0\n"}
-            out = [next((v for k, v in tw.items() if l.startswith(k)), l) for l in lines]
-            for k, v in tw.items():
-                if not any(l.startswith(k) for l in out):
-                    out.append(v)
-            open(opt, "w").writelines(out)
-            notify("🚀 options.txt optimizado a 60 FPS", "#06b6d4")
+            update_bedrock_options({"gfx_viewdistance": 8, "gfx_particleviewdistance": 0})
+            notify("🚀 Perfil ligero aplicado: 8 chunks y partículas reducidas. Se guardó una copia previa.", "#06b6d4")
         except Exception as ex:
             log_event(f"Error boost FPS: {ex}", is_err=True)
-            notify("Sin permiso en Android/data", "#ef4444")
+            notify(f"No se pudo aplicar el perfil: {str(ex)[:65]}", "#ef4444")
+
+    def restore_options(_=None):
+        try:
+            backup_dir = os.path.join(BASE, "Respaldo_opciones")
+            backups = sorted(
+                (os.path.join(backup_dir, name) for name in os.listdir(backup_dir) if name.startswith("options_") and name.endswith(".txt")),
+                reverse=True,
+            )
+            if not backups:
+                notify("Aún no hay una copia de options.txt para restaurar.", "#f59e0b")
+                return
+            options_path = os.path.join(GAME, "minecraftpe", "options.txt")
+            os.makedirs(os.path.dirname(options_path), exist_ok=True)
+            shutil.copy2(backups[0], options_path)
+            notify("✅ Se restauró la copia más reciente de options.txt.", "#10b981")
+        except Exception as ex:
+            log_event(f"Error restaurando options.txt: {ex}", is_err=True)
+            notify(f"No se pudo restaurar: {str(ex)[:65]}", "#ef4444")
 
     def backup_worlds(_=None):
-        wdir = os.path.join(GAME, "minecraftWorlds")
-        if not os.path.isdir(wdir):
-            log_event("minecraftWorlds no accesible", is_err=True)
-            notify("No se encontraron mundos", "#f59e0b")
-            return
-        shutil.make_archive(os.path.join(WBKP, f"Mundos_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}"), "zip", wdir)
-        notify("💾 Respaldo guardado", "#10b981")
+        try:
+            wdir = os.path.join(GAME, "minecraftWorlds")
+            if not os.path.isdir(wdir):
+                notify("No se encontraron mundos o Android no concedió acceso a sus archivos.", "#f59e0b")
+                return
+            os.makedirs(WBKP, exist_ok=True)
+            shutil.make_archive(os.path.join(WBKP, f"Mundos_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"), "zip", wdir)
+            notify("💾 Respaldo de mundos guardado en MC_Studio_Ultra/Respaldo_Mundos.", "#10b981")
+        except Exception as ex:
+            log_event(f"Error respaldando mundos: {ex}", is_err=True)
+            notify(f"No se pudo respaldar: {str(ex)[:65]}", "#ef4444")
 
     def export_share_pack(_=None):
-        tmp = os.path.join(BASE, "_tmp_share")
-        shutil.rmtree(tmp, ignore_errors=True)
-        os.makedirs(tmp, exist_ok=True)
-        cnt = 0
-        for sub in ("resource_packs", "behavior_packs"):
-            sp = os.path.join(GAME, sub)
-            if os.path.isdir(sp):
-                for m in os.listdir(sp):
-                    shutil.copytree(os.path.join(sp, m), os.path.join(tmp, f"{sub[:2]}_{m}"), dirs_exist_ok=True)
-                    cnt += 1
-        if cnt == 0:
+        tmp = tempfile.mkdtemp(prefix="_tmp_share_", dir=BASE)
+        try:
+            pack_files = []
+            for sub in ("resource_packs", "behavior_packs"):
+                source = os.path.join(GAME, sub)
+                if not os.path.isdir(source):
+                    continue
+                for name in os.listdir(source):
+                    pack_dir = os.path.join(source, name)
+                    if not os.path.isdir(pack_dir) or not os.path.isfile(os.path.join(pack_dir, "manifest.json")):
+                        continue
+                    archive_base = os.path.join(tmp, safe_pack_name(f"{sub}_{name}"))
+                    zip_path = shutil.make_archive(archive_base, "zip", pack_dir)
+                    mcpack_path = archive_base + ".mcpack"
+                    os.replace(zip_path, mcpack_path)
+                    pack_files.append(mcpack_path)
+            if not pack_files:
+                notify("No hay packs Bedrock activos para exportar.", "#f59e0b")
+                return
+            final_mc = os.path.join(BASE, f"Mi_Pack_Android_{time.strftime('%Y%m%d_%H%M%S')}.mcaddon")
+            with zipfile.ZipFile(final_mc, "w", compression=zipfile.ZIP_DEFLATED) as addon:
+                for pack_file in pack_files:
+                    addon.write(pack_file, os.path.basename(pack_file))
+            open_with_minecraft(final_mc)
+        except Exception as ex:
+            log_event(f"Error exportando .mcaddon: {ex}", is_err=True)
+            notify(f"No se pudo exportar el pack: {str(ex)[:65]}", "#ef4444")
+        finally:
             shutil.rmtree(tmp, ignore_errors=True)
-            notify("Sin mods activos", "#f59e0b")
-            return
-        out_p = os.path.join(BASE, "Mi_Pack_Android")
-        shutil.make_archive(out_p, "zip", tmp)
-        final_mc = out_p + ".mcaddon"
-        if os.path.exists(final_mc):
-            os.remove(final_mc)
-        shutil.move(out_p + ".zip", final_mc)
-        shutil.rmtree(tmp, ignore_errors=True)
-        open_with_minecraft(final_mc)
 
     def open_logs_dialog(_=None):
         try:
@@ -528,11 +1232,14 @@ def run_app_ui(page: ft.Page):
             notify("📋 Log completo copiado al portapapeles", "#38bdf8")
 
         def clear_logs(e):
-            BOOT_ERRORS.clear()
             try:
-                open(LOG_FILE, "w").write("")
-            except Exception:
-                pass
+                with open(LOG_FILE, "w", encoding="utf-8") as fp:
+                    fp.write("")
+            except Exception as ex:
+                log_event(f"Error limpiando logs: {ex}", is_err=True)
+                notify(f"No se pudieron limpiar los logs: {str(ex)[:65]}", "#ef4444")
+                return
+            BOOT_ERRORS.clear()
             log_box.value = "✅ Registro limpiado."
             page.update()
 
@@ -549,14 +1256,69 @@ def run_app_ui(page: ft.Page):
         )
         show_modal(dlg_log)
 
+    bedrock_path_input = ft.TextField(
+        label="Carpeta com.mojang de Bedrock",
+        value=GAME,
+        text_size=11,
+        bgcolor="#12121c",
+        border_color="#334155",
+        expand=True,
+    )
+    java_path_input = ft.TextField(
+        label="Carpeta .minecraft de PojavLauncher",
+        value=java_game_dir["value"],
+        text_size=11,
+        bgcolor="#12121c",
+        border_color="#334155",
+        expand=True,
+    )
+    downloads_path_input = ft.TextField(
+        label="Carpeta para guardar descargas",
+        value=download_directory["value"],
+        text_size=11,
+        bgcolor="#12121c",
+        border_color="#334155",
+        expand=True,
+    )
+    game_path_fields.update({
+        "bedrock": bedrock_path_input,
+        "java": java_path_input,
+        "downloads": downloads_path_input,
+    })
+
     tools_view = ft.Column(spacing=10, scroll=ft.ScrollMode.ADAPTIVE, expand=True, controls=[
         ft.Container(bgcolor="#0f0f17", border_radius=16, padding=14, content=ft.Column([
-            ft.Text("🔭 Desbloquear Chunks en Android", size=14, weight=ft.FontWeight.BOLD, color="#38bdf8"),
+            ft.Text("📁 Carpetas de juego y descargas", size=14, weight=ft.FontWeight.BOLD, color="#38bdf8"),
+            ft.Text("Detecta automáticamente las rutas habituales o selecciónalas con el explorador del teléfono.", size=11, color="#94a3b8"),
+            ft.FilledButton("🔎 Detectar carpetas", bgcolor="#334155", color="#ffffff", on_click=detect_game_paths),
+            ft.Row([
+                bedrock_path_input,
+                ft.IconButton(ft.Icons.FOLDER_OPEN, tooltip="Elegir carpeta Bedrock", on_click=lambda e: browse_game_path("bedrock")),
+                ft.IconButton(ft.Icons.SAVE_OUTLINED, tooltip="Guardar ruta Bedrock", on_click=lambda e: save_path_from_field("bedrock")),
+            ]),
+            ft.Row([
+                java_path_input,
+                ft.IconButton(ft.Icons.FOLDER_OPEN, tooltip="Elegir carpeta Java", on_click=lambda e: browse_game_path("java")),
+                ft.IconButton(ft.Icons.SAVE_OUTLINED, tooltip="Guardar ruta Java", on_click=lambda e: save_path_from_field("java")),
+            ]),
+            ft.Row([
+                downloads_path_input,
+                ft.IconButton(ft.Icons.FOLDER_OPEN, tooltip="Elegir carpeta de descargas", on_click=lambda e: browse_game_path("downloads")),
+                ft.IconButton(ft.Icons.SAVE_OUTLINED, tooltip="Guardar carpeta de descargas", on_click=lambda e: save_path_from_field("downloads")),
+            ]),
+        ], spacing=8)),
+        ft.Container(bgcolor="#0f0f17", border_radius=16, padding=14, content=ft.Column([
+            ft.Text("🎮 Importación Bedrock", size=14, weight=ft.FontWeight.BOLD, color="#38bdf8"),
+            ft.Text(".mcpack y .mcaddon se clasifican por su manifest; .mcworld va a mundos y .mctemplate a plantillas.", size=11, color="#94a3b8"),
+        ], spacing=8)),
+        ft.Container(bgcolor="#0f0f17", border_radius=16, padding=14, content=ft.Column([
+            ft.Text("🔭 Distancia de renderizado (Bedrock)", size=14, weight=ft.FontWeight.BOLD, color="#38bdf8"),
             ft.Row([ft.FilledButton(f"{c} Chunks", bgcolor="#06b6d4", color="#000000", on_click=lambda e, ch=c: apply_chunks(ch)) for c in (12, 16, 24, 32)], wrap=True, spacing=6)
         ])),
         ft.Container(bgcolor="#0f0f17", border_radius=16, padding=14, content=ft.Column([
-            ft.Text("⚡ Rendimiento y Diagnóstico", size=14, weight=ft.FontWeight.BOLD, color="#f97316"),
-            ft.FilledButton("🚀 Boost 60 FPS (options.txt)", bgcolor="#06b6d4", color="#000000", width=340, on_click=boost_fps),
+            ft.Text("⚡ Rendimiento, respaldo y diagnóstico", size=14, weight=ft.FontWeight.BOLD, color="#f97316"),
+            ft.FilledButton("🚀 Perfil ligero Bedrock (reversible)", bgcolor="#06b6d4", color="#000000", width=340, on_click=boost_fps),
+            ft.OutlinedButton("↩ Restaurar options.txt anterior", on_click=restore_options),
             ft.FilledButton("💾 Respaldar Todos los Mundos", bgcolor="#2563eb", color="#ffffff", width=340, on_click=backup_worlds),
             ft.FilledButton("📤 Exportar Pack .mcaddon", bgcolor="#10b981", color="#000000", width=340, on_click=export_share_pack),
             ft.FilledButton(f"🐛 Ver y Copiar Logs ({len(BOOT_ERRORS)} avisos)", bgcolor="#ef4444" if BOOT_ERRORS else "#334155", color="#ffffff", width=340, on_click=open_logs_dialog),
@@ -567,10 +1329,37 @@ def run_app_ui(page: ft.Page):
         tutorial_banner.visible = not tutorial_banner.visible
         page.update()
 
-    tab0_view = ft.Column([tutorial_banner, ft.Row([search_box, ft.IconButton(ft.Icons.SEARCH, icon_color="#f97316", on_click=search_cf)]), store_list], expand=True)
-    tab1_view = ft.Column([ft.Row([ft.FilledButton("📂 Buscar .mcpack / .mcaddon", bgcolor="#10b981", color="#000000", expand=True, on_click=open_file_scanner), ft.IconButton(ft.Icons.REFRESH, icon_color="#38bdf8", on_click=refresh_my_mods)]), mods_list], expand=True)
-    tab2_view = ft.Column([ft.FilledButton("📂 Importar .mcpack / .mcaddon", bgcolor="#3b82f6", color="#ffffff", width=400, on_click=open_file_scanner), dl_list], expand=True)
-    switcher = ft.AnimatedSwitcher(content=tab0_view, transition=ft.AnimatedSwitcherTransition.SCALE, duration=260, reverse_duration=200, expand=True)
+    java_hint = ft.Text(
+        "Java instala .jar en PojavLauncher (requiere Fabric/Forge y versión compatibles). Bedrock instala packs, mundos y plantillas en su carpeta correspondiente.",
+        size=11,
+        color="#94a3b8",
+    )
+    java_hint.visible = False
+    bedrock_choice = ft.FilledButton("📱 Bedrock", bgcolor="#10b981", color="#000000", expand=True)
+    java_choice = ft.OutlinedButton("☕ Java", expand=True)
+
+    def select_edition(value):
+        edition["value"] = value
+        bedrock_choice.bgcolor = "#10b981" if value == "bedrock" else "#1e293b"
+        bedrock_choice.color = "#000000" if value == "bedrock" else "#cbd5e1"
+        java_choice.bgcolor = "#10b981" if value == "java" else None
+        java_choice.color = "#000000" if value == "java" else None
+        java_hint.visible = value == "java"
+        store_list.controls.clear()
+        page.update()
+
+    bedrock_choice.on_click = lambda e: select_edition("bedrock")
+    java_choice.on_click = lambda e: select_edition("java")
+    tab0_view = ft.Column([
+        tutorial_banner,
+        ft.Row([bedrock_choice, java_choice], spacing=8),
+        java_hint,
+        ft.Row([search_box, ft.IconButton(ft.Icons.SEARCH, icon_color="#f97316", on_click=search_cf)]),
+        store_list,
+    ], expand=True)
+    tab1_view = ft.Column([ft.Row([ft.FilledButton("📂 Importar pack, mundo o plantilla", bgcolor="#10b981", color="#000000", expand=True, on_click=open_file_scanner), ft.IconButton(ft.Icons.REFRESH, icon_color="#38bdf8", on_click=refresh_my_mods)]), mods_list], expand=True)
+    tab2_view = ft.Column([ft.FilledButton("📂 Importar archivo Bedrock", bgcolor="#3b82f6", color="#ffffff", width=400, on_click=open_file_scanner), dl_list], expand=True)
+    switcher = ft.AnimatedSwitcher(content=tab0_view, transition=ft.AnimatedSwitcherTransition.FADE, duration=320, reverse_duration=240, expand=True)
 
     def on_nav_change(e):
         idx = e.control.selected_index
@@ -625,7 +1414,8 @@ def main(page: ft.Page):
         )
         page.update()
 
-if hasattr(ft, "run"):
-    ft.run(main)
-else:
-    ft.app(target=main)
+if __name__ == "__main__":
+    if hasattr(ft, "run"):
+        ft.run(main)
+    else:
+        ft.app(target=main)
