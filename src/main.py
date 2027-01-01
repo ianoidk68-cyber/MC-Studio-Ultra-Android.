@@ -1,10 +1,6 @@
 import os, re, sys, json, time, shutil, zipfile, datetime, traceback, threading, urllib.request, urllib.parse
 import flet as ft
 
-# Compatibilidad universal entre Flet 0.25 y Flet 0.80+
-if not hasattr(ft, "ElevatedButton") and hasattr(ft, "Button"):
-    ft.ElevatedButton = ft.Button
-
 SYS_LANG = "en" if str(os.environ.get("LANG", "es")).lower().startswith("en") else "es"
 
 I18N = {
@@ -26,7 +22,8 @@ I18N = {
 
 SAFE_HOME = os.path.expanduser("~") if os.path.expanduser("~") not in ("", "/") else os.getcwd()
 BASE = os.path.join(SAFE_HOME, "MC_Studio_Ultra")
-PUBLIC_DL = "/storage/emulated/0/Download/MC_Studio_Ultra"
+PUBLIC_DL = "/storage/emulated/0/Download"
+PUBLIC_STUDIO = "/storage/emulated/0/Download/MC_Studio_Ultra"
 GAME = "/storage/emulated/0/Android/data/com.mojang.minecraftpe/files/games/com.mojang"
 if not os.path.isdir(GAME) and os.path.isdir("/storage/emulated/0/games/com.mojang"):
     GAME = "/storage/emulated/0/games/com.mojang"
@@ -54,19 +51,7 @@ for d in [BASE, DIS + "/resource_packs", DIS + "/behavior_packs", WBKP]:
     except Exception as ex:
         log_event(f"No se pudo crear {d}: {ex}", is_err=True)
 
-def run_startup_audit():
-    log_event(f"Python {sys.version.split()[0]} | Flet {getattr(ft, '__version__', 'unknown')}")
-    if not os.path.isdir(GAME):
-        log_event(f"Ruta com.mojang no accesible directamente ({GAME}). Usa el botón '🎮 Abrir en MC' en Android 11+.", is_err=True)
-    else:
-        log_event(f"Ruta com.mojang detectada: {GAME}")
-    try:
-        os.makedirs(PUBLIC_DL, exist_ok=True)
-        log_event(f"Carpeta pública Download accesible: {PUBLIC_DL}")
-    except Exception as ex:
-        log_event(f"Sin acceso directo a Download público: {ex}", is_err=True)
-
-run_startup_audit()
+log_event(f"Python {sys.version.split()[0]} | Flet {getattr(ft, '__version__', 'unknown')}")
 
 CF_API = "".join(["https://", "api.", "curseforge", ".com/v1"])
 CF_CDN = "".join(["https://", "edge.", "forgecdn", ".net/files"])
@@ -80,7 +65,7 @@ def load_cf_vault():
             if isinstance(data, dict) and isinstance(data.get("keys"), list):
                 vault = data
         except Exception as ex:
-            log_event(f"Error leyendo bóveda de keys: {ex}", is_err=True)
+            log_event(f"Error leyendo bóveda: {ex}", is_err=True)
     return vault
 
 def save_cf_vault(vault):
@@ -88,7 +73,7 @@ def save_cf_vault(vault):
     try:
         open(vp, "w", encoding="utf-8").write(json.dumps(vault, ensure_ascii=False, indent=2))
     except Exception as ex:
-        log_event(f"Error guardando bóveda de keys: {ex}", is_err=True)
+        log_event(f"Error guardando bóveda: {ex}", is_err=True)
 
 def get_cf_key():
     v = load_cf_vault()
@@ -158,60 +143,148 @@ def run_app_ui(page: ft.Page):
         return I18N.get(lang, I18N["es"]).get(k, k)
 
     def notify(msg, color="#10b981"):
-        sb = ft.SnackBar(ft.Text(msg, color="#ffffff", weight=ft.FontWeight.BOLD), bgcolor=color)
-        if hasattr(page, "open"):
-            page.open(sb)
-        else:
-            page.snack_bar = sb
-            sb.open = True
+        try:
+            sb = ft.SnackBar(ft.Text(msg, color="#ffffff", weight=ft.FontWeight.BOLD), bgcolor=color)
+            if hasattr(page, "show_dialog"):
+                page.show_dialog(sb)
+            elif hasattr(page, "open"):
+                page.open(sb)
+            else:
+                page.snack_bar = sb
+                sb.open = True
+                page.update()
+        except Exception as ex:
+            log_event(f"Notify fallback ({msg}): {ex}", is_err=True)
+
+    def show_modal(dlg):
+        try:
+            if hasattr(page, "show_dialog"):
+                page.show_dialog(dlg)
+            elif hasattr(page, "open"):
+                page.open(dlg)
+            else:
+                page.dialog = dlg
+                dlg.open = True
+                page.update()
+        except Exception as ex:
+            log_event(f"Error abriendo diálogo: {ex}", is_err=True)
+
+    def close_modal(dlg):
+        try:
+            if hasattr(page, "pop_dialog"):
+                page.pop_dialog()
+            elif hasattr(page, "close"):
+                page.close(dlg)
+            else:
+                dlg.open = False
+                page.update()
+        except Exception:
+            dlg.open = False
             page.update()
 
     def open_with_minecraft(file_path):
         if not os.path.isfile(file_path):
-            log_event(f"Archivo no encontrado al abrir en MC: {file_path}", is_err=True)
+            log_event(f"Archivo no encontrado: {file_path}", is_err=True)
             notify("Archivo no encontrado", "#ef4444")
             return
         target_p = file_path
         try:
-            os.makedirs(PUBLIC_DL, exist_ok=True)
-            pub_copy = os.path.join(PUBLIC_DL, os.path.basename(file_path))
+            os.makedirs(PUBLIC_STUDIO, exist_ok=True)
+            pub_copy = os.path.join(PUBLIC_STUDIO, os.path.basename(file_path))
             shutil.copy2(file_path, pub_copy)
             target_p = pub_copy
         except Exception as ex:
-            log_event(f"No se pudo copiar a Download público: {ex}", is_err=True)
+            log_event(f"No se pudo copiar a Download/MC_Studio_Ultra: {ex}", is_err=True)
         try:
             page.launch_url(f"file://{target_p}")
             notify("🎮 Abriendo paquete con Minecraft...", "#38bdf8")
         except Exception as ex:
-            log_event(f"Error launch_url con Minecraft: {ex}", is_err=True)
+            log_event(f"Error launch_url: {ex}", is_err=True)
             notify(f"Guardado en Download/MC_Studio_Ultra: {os.path.basename(target_p)}", "#f59e0b")
 
-    def on_file_picked(e: ft.FilePickerResultEvent):
-        if not e.files:
+    # Escaner nativo de archivos .mcpack / .mcaddon en Download y carpeta interna (sin plugins externos)
+    def open_file_scanner(_=None):
+        found_files = []
+        for folder in [PUBLIC_DL, PUBLIC_STUDIO, BASE]:
+            if os.path.isdir(folder):
+                try:
+                    for fn in sorted(os.listdir(folder)):
+                        if fn.lower().endswith((".mcpack", ".mcaddon", ".zip")):
+                            found_files.append(os.path.join(folder, fn))
+                except Exception as ex:
+                    log_event(f"Sin lectura en {folder}: {ex}", is_err=True)
+
+        items_col = ft.Column(spacing=8, scroll=ft.ScrollMode.ADAPTIVE, height=280)
+        if not found_files:
+            items_col.controls.append(ft.Text("No se encontraron archivos .mcpack o .mcaddon en Download/.\nDescarga uno desde CurseForge o guarda tu archivo en la carpeta Download del teléfono.", size=12, color="#94a3b8"))
+        else:
+            for fp in found_files[:30]:
+                bn = os.path.basename(fp)
+                def _inst_auto(e, p=fp):
+                    try:
+                        cnt = install_pack_to_folders(p)
+                        dl_recent.insert(0, {"title": os.path.basename(p), "path": p, "status": f"✅ {cnt} pack(s) instalados"})
+                        refresh_my_mods(); refresh_dl_tab(); close_modal(dlg_scan)
+                        notify(f"✅ Instalado ({cnt} pack/s)", "#10b981")
+                    except Exception as err:
+                        log_event(f"Fallo auto-install ({err}), abriendo en MC...", is_err=True)
+                        close_modal(dlg_scan); open_with_minecraft(p)
+
+                items_col.controls.append(ft.Container(
+                    bgcolor="#181828", border_radius=12, padding=10,
+                    content=ft.Column([
+                        ft.Text(bn, size=12, weight=ft.FontWeight.BOLD, color="#ffffff"),
+                        ft.Row([
+                            ft.FilledButton("⚡ Auto", bgcolor="#10b981", color="#000000", expand=True, on_click=_inst_auto),
+                            ft.FilledButton("🎮 Abrir MC", bgcolor="#3b82f6", color="#ffffff", expand=True, on_click=lambda e, p=fp: (close_modal(dlg_scan), open_with_minecraft(p)))
+                        ], spacing=6)
+                    ], spacing=6)
+                ))
+
+        dlg_scan = ft.AlertDialog(
+            modal=True,
+            bgcolor="#11111a",
+            title=ft.Text(f"📂 Archivos encontrados ({len(found_files)})", color="#38bdf8", weight=ft.FontWeight.BOLD, size=15),
+            content=ft.Container(width=330, content=items_col),
+            actions=[ft.TextButton("Cerrar", on_click=lambda e: close_modal(dlg_scan))]
+        )
+        show_modal(dlg_scan)
+
+    # Banner interactivo de API Key visible en la pantalla principal si falta clave
+    inline_key_input = ft.TextField(hint_text=tr("key_ph"), bgcolor="#181828", border_color="#f97316", password=True, can_reveal_password=True, expand=True)
+
+    def save_inline_key(_=None):
+        kv = (inline_key_input.value or "").strip()
+        if len(kv) < 12:
+            notify("Pega una API Key válida ($2a$10$...)", "#ef4444")
             return
-        for f in e.files:
-            if not f.path:
-                continue
-            dst_copy = os.path.join(BASE, os.path.basename(f.path))
-            if os.path.abspath(f.path) != os.path.abspath(dst_copy):
-                shutil.copy2(f.path, dst_copy)
-            try:
-                cnt = install_pack_to_folders(dst_copy)
-                dl_recent.insert(0, {"title": os.path.basename(dst_copy), "path": dst_copy, "status": f"✅ {cnt} pack(s) instalados"})
-                refresh_my_mods()
-                refresh_dl_tab()
-                notify(f"✅ Instalado en carpetas ({cnt} pack/s)", "#10b981")
-            except Exception as ex:
-                log_event(f"Instalación auto falló ({ex}), abriendo con Minecraft...", is_err=True)
-                dl_recent.insert(0, {"title": os.path.basename(dst_copy), "path": dst_copy, "status": "🎮 Listo para abrir en MC"})
-                refresh_dl_tab()
-                open_with_minecraft(dst_copy)
+        v = load_cf_vault()
+        nid = f"k_{int(time.time()*1000)}"
+        v["keys"].append({"id": nid, "name": "Key Android", "key": kv})
+        v["active_id"] = nid
+        save_cf_vault(v)
+        tutorial_banner.visible = False
+        page.update()
+        notify("✅ API Key guardada en tu teléfono", "#10b981")
+        search_cf()
 
-    file_picker = ft.FilePicker(on_result=on_file_picked)
-    page.overlay.append(file_picker)
-
-    def pick_local_mod(_=None):
-        file_picker.pick_files(allow_multiple=True, allowed_extensions=["mcpack", "mcaddon", "zip"])
+    tutorial_banner = ft.Container(
+        visible=not bool(get_cf_key()),
+        bgcolor="#161624",
+        border=ft.border.all(1, "#f97316"),
+        border_radius=16,
+        padding=12,
+        content=ft.Column([
+            ft.Text(tr("tut_title"), size=15, weight=ft.FontWeight.BOLD, color="#38bdf8"),
+            ft.Text(tr("tut_sub"), size=12, color="#e2e8f0"),
+            ft.Text("1. Abre https://curseforge.com y crea tu API Key.\n2. Pégala aquí abajo y toca Guardar:", size=11, color="#94a3b8"),
+            ft.Row([inline_key_input]),
+            ft.Row([
+                ft.FilledButton("🌐 Ir a CurseForge", bgcolor="#334155", color="#ffffff", expand=True, on_click=lambda e: page.launch_url("https://curseforge.com")),
+                ft.FilledButton(tr("tut_btn"), bgcolor="#10b981", color="#000000", expand=True, on_click=save_inline_key),
+            ], spacing=8)
+        ], spacing=8)
+    )
 
     store_list = ft.Column(spacing=10, scroll=ft.ScrollMode.ADAPTIVE, expand=True)
     search_box = ft.TextField(hint_text=tr("search"), bgcolor="#12121c", border_color="#f97316", border_radius=14, expand=True)
@@ -257,7 +330,23 @@ def run_app_ui(page: ft.Page):
 
     def search_cf(_=None):
         if not get_cf_key():
-            open_tutorial_dialog()
+            tutorial_banner.visible = True
+            page.update()
+            notify("Primero guarda tu API Key arriba 👆", "#f59e0b")
+            return
+        q = urllib.parse.quote((search_box.value or "").strip())
+        store_list.controls.clear()
+        store_list.controls.append(ft.ProgressBar(color="#f97316"))
+        page.update()
+
+        def _fetch():
+            cards = []
+            try:
+    def search_cf(_=None):
+        if not get_cf_key():
+            tutorial_banner.visible = True
+            page.update()
+            notify("Primero guarda tu API Key arriba 👆", "#f59e0b")
             return
         q = urllib.parse.quote((search_box.value or "").strip())
         store_list.controls.clear()
@@ -284,8 +373,8 @@ def run_app_ui(page: ft.Page):
                             ]),
                             ft.Text(item["desc"][:110], size=12, color="#94a3b8"),
                             ft.Row([
-                                ft.Button(tr("auto_inst"), bgcolor="#10b981", color="#000000", expand=True, on_click=lambda e, it=item: start_download(it, False)),
-                                ft.Button(tr("open_mc"), bgcolor="#3b82f6", color="#ffffff", expand=True, on_click=lambda e, it=item: start_download(it, True))
+                                ft.FilledButton(tr("auto_inst"), bgcolor="#10b981", color="#000000", expand=True, on_click=lambda e, it=item: start_download(it, False)),
+                                ft.FilledButton(tr("open_mc"), bgcolor="#3b82f6", color="#ffffff", expand=True, on_click=lambda e, it=item: start_download(it, True))
                             ], spacing=8)
                         ], spacing=8)
                     ))
@@ -340,7 +429,7 @@ def run_app_ui(page: ft.Page):
                         ])
                     ))
         if found == 0:
-            mods_list.controls.append(ft.Text("Sin mods aún. Usa '📂 Abrir archivo' o explora CurseForge.", color="#94a3b8", size=12))
+            mods_list.controls.append(ft.Text("Sin mods aún. Usa '📂 Buscar .mcpack / .mcaddon' o explora CurseForge.", color="#94a3b8", size=12))
         page.update()
 
     dl_list = ft.Column(spacing=8, scroll=ft.ScrollMode.ADAPTIVE, expand=True)
@@ -359,8 +448,8 @@ def run_app_ui(page: ft.Page):
         for it in dl_recent[:20]:
             fp = it.get("path", "")
             btns = [
-                ft.Button("⚡ Auto", bgcolor="#10b981", color="#000000", on_click=lambda e, p=fp: (install_pack_to_folders(p), refresh_my_mods(), notify("Instalado", "#10b981"))),
-                ft.Button("🎮 Abrir MC", bgcolor="#3b82f6", color="#ffffff", on_click=lambda e, p=fp: open_with_minecraft(p))
+                ft.FilledButton("⚡ Auto", bgcolor="#10b981", color="#000000", on_click=lambda e, p=fp: (install_pack_to_folders(p), refresh_my_mods(), notify("Instalado", "#10b981"))),
+                ft.FilledButton("🎮 Abrir MC", bgcolor="#3b82f6", color="#ffffff", on_click=lambda e, p=fp: open_with_minecraft(p))
             ] if (fp and os.path.isfile(fp)) else []
             dl_list.controls.append(ft.Container(bgcolor="#11111a", border_radius=12, padding=10, content=ft.Column([ft.Text(it["title"], size=13, weight=ft.FontWeight.BOLD, color="#ffffff"), ft.Text(it["status"], size=11, color="#34d399"), ft.Row(btns, spacing=8) if btns else ft.Container()], spacing=6)))
         page.update()
@@ -428,7 +517,6 @@ def run_app_ui(page: ft.Page):
         shutil.rmtree(tmp, ignore_errors=True)
         open_with_minecraft(final_mc)
 
-    # --- VISOR DE DIAGNOSTICO Y LOGS COPIABLE ---
     def open_logs_dialog(_=None):
         try:
             full_log = open(LOG_FILE, "r", encoding="utf-8").read() if os.path.isfile(LOG_FILE) else "Sin registros aún."
@@ -455,75 +543,36 @@ def run_app_ui(page: ft.Page):
             modal=True,
             bgcolor="#11111a",
             title=ft.Text(f"🐛 Diagnóstico y Logs ({len(BOOT_ERRORS)} avisos)", color="#38bdf8", weight=ft.FontWeight.BOLD, size=15),
-            content=ft.Container(width=340, content=log_box),
+            content=ft.Container(width=330, content=log_box),
             actions=[
-                ft.Button("📋 Copiar Log", bgcolor="#38bdf8", color="#000000", on_click=copy_logs),
+                ft.FilledButton("📋 Copiar Log", bgcolor="#38bdf8", color="#000000", on_click=copy_logs),
                 ft.TextButton("🧹 Limpiar", on_click=clear_logs),
-                ft.TextButton("Cerrar", on_click=lambda e: page.close(dlg_log) if hasattr(page, "close") else setattr(dlg_log, "open", False) or page.update())
+                ft.TextButton("Cerrar", on_click=lambda e: close_modal(dlg_log))
             ]
         )
-        if hasattr(page, "open"):
-            page.open(dlg_log)
-        else:
-            page.dialog = dlg_log
-            dlg_log.open = True
-            page.update()
+        show_modal(dlg_log)
 
     tools_view = ft.Column(spacing=10, scroll=ft.ScrollMode.ADAPTIVE, expand=True, controls=[
         ft.Container(bgcolor="#0f0f17", border_radius=16, padding=14, content=ft.Column([
             ft.Text("🔭 Desbloquear Chunks en Android", size=14, weight=ft.FontWeight.BOLD, color="#38bdf8"),
-            ft.Row([ft.Button(f"{c} Chunks", bgcolor="#06b6d4", color="#000000", on_click=lambda e, ch=c: apply_chunks(ch)) for c in (12, 16, 24, 32)], wrap=True, spacing=6)
+            ft.Row([ft.FilledButton(f"{c} Chunks", bgcolor="#06b6d4", color="#000000", on_click=lambda e, ch=c: apply_chunks(ch)) for c in (12, 16, 24, 32)], wrap=True, spacing=6)
         ])),
         ft.Container(bgcolor="#0f0f17", border_radius=16, padding=14, content=ft.Column([
             ft.Text("⚡ Rendimiento y Diagnóstico", size=14, weight=ft.FontWeight.BOLD, color="#f97316"),
-            ft.Button("🚀 Boost 60 FPS (options.txt)", bgcolor="#06b6d4", color="#000000", width=340, on_click=boost_fps),
-            ft.Button("💾 Respaldar Todos los Mundos", bgcolor="#2563eb", color="#ffffff", width=340, on_click=backup_worlds),
-            ft.Button("📤 Exportar Pack .mcaddon", bgcolor="#10b981", color="#000000", width=340, on_click=export_share_pack),
-            ft.Button(f"🐛 Ver y Copiar Logs ({len(BOOT_ERRORS)} errores)", bgcolor="#ef4444" if BOOT_ERRORS else "#334155", color="#ffffff", width=340, on_click=open_logs_dialog),
+            ft.FilledButton("🚀 Boost 60 FPS (options.txt)", bgcolor="#06b6d4", color="#000000", width=340, on_click=boost_fps),
+            ft.FilledButton("💾 Respaldar Todos los Mundos", bgcolor="#2563eb", color="#ffffff", width=340, on_click=backup_worlds),
+            ft.FilledButton("📤 Exportar Pack .mcaddon", bgcolor="#10b981", color="#000000", width=340, on_click=export_share_pack),
+            ft.FilledButton(f"🐛 Ver y Copiar Logs ({len(BOOT_ERRORS)} avisos)", bgcolor="#ef4444" if BOOT_ERRORS else "#334155", color="#ffffff", width=340, on_click=open_logs_dialog),
         ], spacing=8))
     ])
 
-    def open_tutorial_dialog(_=None):
-        key_in = ft.TextField(hint_text=tr("key_ph"), bgcolor="#181828", border_color="#38bdf8", password=True, can_reveal_password=True)
+    def toggle_tutorial_banner(_=None):
+        tutorial_banner.visible = not tutorial_banner.visible
+        page.update()
 
-        def save_k(e):
-            kv = (key_in.value or "").strip()
-            if len(kv) < 12:
-                notify("API Key inválida", "#ef4444")
-                return
-            v = load_cf_vault()
-            nid = f"k_{int(time.time()*1000)}"
-            v["keys"].append({"id": nid, "name": "Key Android", "key": kv})
-            v["active_id"] = nid
-            save_cf_vault(v)
-            if hasattr(page, "close"):
-                page.close(dlg)
-            else:
-                dlg.open = False
-                page.update()
-            notify("✅ API Key guardada", "#10b981")
-            search_cf()
-
-        dlg = ft.AlertDialog(
-            modal=True,
-            bgcolor="#11111a",
-            title=ft.Text(tr("tut_title"), color="#38bdf8", weight=ft.FontWeight.BOLD),
-            content=ft.Column([ft.Text(tr("tut_sub"), size=12, color="#e2e8f0"), key_in], tight=True, spacing=10),
-            actions=[
-                ft.TextButton("🌐 CurseForge Console", on_click=lambda e: page.launch_url("https://curseforge.com")),
-                ft.Button(tr("tut_btn"), bgcolor="#10b981", color="#000000", on_click=save_k)
-            ]
-        )
-        if hasattr(page, "open"):
-            page.open(dlg)
-        else:
-            page.dialog = dlg
-            dlg.open = True
-            page.update()
-
-    tab0_view = ft.Column([ft.Row([search_box, ft.IconButton(ft.Icons.SEARCH, icon_color="#f97316", on_click=search_cf)]), store_list], expand=True)
-    tab1_view = ft.Column([ft.Row([ft.Button("📂 Abrir archivo (.mcpack / .mcaddon)", bgcolor="#10b981", color="#000000", expand=True, on_click=pick_local_mod), ft.IconButton(ft.Icons.REFRESH, icon_color="#38bdf8", on_click=refresh_my_mods)]), mods_list], expand=True)
-    tab2_view = ft.Column([ft.Button("📂 Importar .mcpack / .mcaddon", bgcolor="#3b82f6", color="#ffffff", width=400, on_click=pick_local_mod), dl_list], expand=True)
+    tab0_view = ft.Column([tutorial_banner, ft.Row([search_box, ft.IconButton(ft.Icons.SEARCH, icon_color="#f97316", on_click=search_cf)]), store_list], expand=True)
+    tab1_view = ft.Column([ft.Row([ft.FilledButton("📂 Buscar .mcpack / .mcaddon", bgcolor="#10b981", color="#000000", expand=True, on_click=open_file_scanner), ft.IconButton(ft.Icons.REFRESH, icon_color="#38bdf8", on_click=refresh_my_mods)]), mods_list], expand=True)
+    tab2_view = ft.Column([ft.FilledButton("📂 Importar .mcpack / .mcaddon", bgcolor="#3b82f6", color="#ffffff", width=400, on_click=open_file_scanner), dl_list], expand=True)
     switcher = ft.AnimatedSwitcher(content=tab0_view, transition=ft.AnimatedSwitcherTransition.SCALE, duration=260, reverse_duration=200, expand=True)
 
     def on_nav_change(e):
@@ -545,7 +594,7 @@ def run_app_ui(page: ft.Page):
         bgcolor="#0f0f17",
         actions=[
             ft.IconButton(ft.Icons.BUG_REPORT, icon_color="#ef4444" if BOOT_ERRORS else "#38bdf8", tooltip="Logs", on_click=open_logs_dialog),
-            ft.IconButton(ft.Icons.VPN_KEY, icon_color="#f97316", tooltip="CF Key", on_click=open_tutorial_dialog)
+            ft.IconButton(ft.Icons.VPN_KEY, icon_color="#f97316", tooltip="CF Key", on_click=toggle_tutorial_banner)
         ]
     )
     page.navigation_bar = ft.NavigationBar(
@@ -561,9 +610,7 @@ def run_app_ui(page: ft.Page):
         ]
     )
     page.add(switcher)
-    if not get_cf_key():
-        open_tutorial_dialog()
-    else:
+    if get_cf_key():
         search_cf()
 
 def main(page: ft.Page):
@@ -577,7 +624,7 @@ def main(page: ft.Page):
         page.add(
             ft.Text("⚠️ ERROR DETECTADO AL INICIAR", color="#ef4444", size=18, weight=ft.FontWeight.BOLD),
             err_field,
-            ft.Button("📋 Copiar Error Completo", bgcolor="#ef4444", color="#ffffff", on_click=lambda e: page.set_clipboard(tb) if hasattr(page, "set_clipboard") else None)
+            ft.FilledButton("📋 Copiar Error Completo", bgcolor="#ef4444", color="#ffffff", on_click=lambda e: page.set_clipboard(tb) if hasattr(page, "set_clipboard") else None)
         )
         page.update()
 
