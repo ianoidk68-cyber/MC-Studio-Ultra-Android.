@@ -169,6 +169,18 @@ def run_app_ui(page: ft.Page):
         except Exception as ex:
             log_event(f"Error abriendo diálogo: {ex}", is_err=True)
 
+    url_launcher = ft.UrlLauncher()
+
+    async def _launch_url(url, error_message):
+        try:
+            await url_launcher.launch_url(url)
+        except Exception as ex:
+            log_event(f"Error abriendo URL {url}: {ex}", is_err=True)
+            notify(error_message, "#f59e0b")
+
+    def launch_url(url, error_message):
+        page.run_task(_launch_url, url, error_message)
+
     def close_modal(dlg):
         try:
             if hasattr(page, "pop_dialog"):
@@ -195,12 +207,11 @@ def run_app_ui(page: ft.Page):
             target_p = pub_copy
         except Exception as ex:
             log_event(f"No se pudo copiar a Download/MC_Studio_Ultra: {ex}", is_err=True)
-        try:
-            page.launch_url(f"file://{target_p}")
-            notify("🎮 Abriendo paquete con Minecraft...", "#38bdf8")
-        except Exception as ex:
-            log_event(f"Error launch_url: {ex}", is_err=True)
-            notify(f"Guardado en Download/MC_Studio_Ultra: {os.path.basename(target_p)}", "#f59e0b")
+        launch_url(
+            f"file://{target_p}",
+            f"Guardado en Download/MC_Studio_Ultra: {os.path.basename(target_p)}",
+        )
+        notify("🎮 Abriendo paquete con Minecraft...", "#38bdf8")
 
     # Escaner nativo de archivos .mcpack / .mcaddon en Download y carpeta interna (sin plugins externos)
     def open_file_scanner(_=None):
@@ -280,7 +291,7 @@ def run_app_ui(page: ft.Page):
             ft.Text("1. Abre https://curseforge.com y crea tu API Key.\n2. Pégala aquí abajo y toca Guardar:", size=11, color="#94a3b8"),
             ft.Row([inline_key_input]),
             ft.Row([
-                ft.FilledButton("🌐 Ir a CurseForge", bgcolor="#334155", color="#ffffff", expand=True, on_click=lambda e: page.launch_url("https://curseforge.com")),
+                ft.FilledButton("🌐 Ir a CurseForge", bgcolor="#334155", color="#ffffff", expand=True, on_click=lambda e: launch_url("https://curseforge.com", "No se pudo abrir CurseForge")),
                 ft.FilledButton(tr("tut_btn"), bgcolor="#10b981", color="#000000", expand=True, on_click=save_inline_key),
             ], spacing=8)
         ], spacing=8)
@@ -328,20 +339,6 @@ def run_app_ui(page: ft.Page):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def search_cf(_=None):
-        if not get_cf_key():
-            tutorial_banner.visible = True
-            page.update()
-            notify("Primero guarda tu API Key arriba 👆", "#f59e0b")
-            return
-        q = urllib.parse.quote((search_box.value or "").strip())
-        store_list.controls.clear()
-        store_list.controls.append(ft.ProgressBar(color="#f97316"))
-        page.update()
-
-        def _fetch():
-            cards = []
-            try:
     def search_cf(_=None):
         if not get_cf_key():
             tutorial_banner.visible = True
