@@ -1,5 +1,6 @@
-import os, re, sys, json, time, shutil, zipfile, datetime, traceback, urllib.request, urllib.parse, tempfile, stat, asyncio, filecmp
+import os, re, sys, json, time, shutil, zipfile, datetime, traceback, urllib.request, urllib.parse, urllib.error, tempfile, stat, asyncio, filecmp
 import flet as ft
+from html import unescape
 
 SYS_LANG = "en" if str(os.environ.get("LANG", "es")).lower().startswith("en") else "es"
 
@@ -66,6 +67,7 @@ WBKP = os.path.join(BASE, "Respaldo_Mundos")
 LOG_FILE = os.path.join(BASE, "diagnostic_log.txt")
 JAVA_SETTINGS_FILE = os.path.join(BASE, "java_settings.json")
 GAME_PATHS_FILE = os.path.join(BASE, "game_paths.json")
+DOWNLOAD_HISTORY_FILE = os.path.join(BASE, "download_history.json")
 BOOT_ERRORS = []
 MAX_ARCHIVE_ENTRIES = 10000
 MAX_EXTRACTED_BYTES = 1024 * 1024 * 1024
@@ -93,6 +95,141 @@ log_event(f"Python {sys.version.split()[0]} | Flet {getattr(ft, '__version__', '
 
 CF_API = "".join(["https://", "api.", "curseforge", ".com/v1"])
 CF_CDN = "".join(["https://", "edge.", "forgecdn", ".net/files"])
+
+def load_download_history(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        if not isinstance(data, dict):
+            return []
+        recent = [
+            item for item in data.get("recent", [])
+            if isinstance(item, dict)
+            and isinstance(item.get("title"), str)
+            and isinstance(item.get("status"), str)
+        ]
+        for item in data.get("pending", []):
+            if isinstance(item, dict) and isinstance(item.get("title"), str):
+                recent.insert(0, {
+                    "title": item["title"],
+                    "path": "",
+                    "edition": item.get("edition", "bedrock"),
+                    "status": "⚠️ Descarga interrumpida al cerrar la app; vuelve a intentarlo.",
+                })
+        return recent[:100]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, TypeError) as ex:
+        log_event(f"Error leyendo el historial de descargas: {ex}", is_err=True)
+        return []
+
+def save_download_history(path, recent, pending):
+    temp_path = ""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(prefix="download_history_", dir=os.path.dirname(path))
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(
+                {"recent": recent[:100], "pending": pending},
+                fp,
+                ensure_ascii=False,
+                indent=2,
+            )
+        os.replace(temp_path, path)
+        return True
+    except (OSError, TypeError, ValueError) as ex:
+        log_event(f"Error guardando el historial de descargas: {ex}", is_err=True)
+        return False
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+def curseforge_cdn_url(file_id, file_name):
+    file_id = str(file_id)
+    if not file_id.isdigit() or len(file_id) < 5:
+        return ""
+    return f"{CF_CDN}/{file_id[:4]}/{file_id[4:]}/{urllib.parse.quote(file_name)}"
+
+def curseforge_download_url(mod_id, file_id, headers, open_url=None):
+    opener = open_url or urllib.request.urlopen
+    request = urllib.request.Request(
+        f"{CF_API}/mods/{mod_id}/files/{file_id}/download-url",
+        headers=headers,
+    )
+    with opener(request, timeout=20) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    url = payload.get("data") if isinstance(payload, dict) else None
+    return url if isinstance(url, str) and url.startswith(("https://", "http://")) else ""
+
+def download_curseforge_payload(mod_id, file_info, output_path, headers, max_bytes, open_url=None):
+    opener = open_url or urllib.request.urlopen
+    file_id = str(file_info.get("id", ""))
+    file_name = os.path.basename(file_info.get("fileName", ""))
+    direct_url = file_info.get("downloadUrl")
+    urls = [direct_url] if isinstance(direct_url, str) and direct_url.startswith(("https://", "http://")) else []
+    if not urls:
+        try:
+            resolved_url = curseforge_download_url(mod_id, file_id, headers, opener)
+            if resolved_url:
+                urls.append(resolved_url)
+        except urllib.error.HTTPError as ex:
+            if ex.code != 404:
+                raise
+    cdn_url = curseforge_cdn_url(file_id, file_name)
+    if not direct_url and cdn_url and cdn_url not in urls:
+        urls.append(cdn_url)
+    last_404 = None
+    index = 0
+    while index < len(urls):
+        url = urls[index]
+        index += 1
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "MCStudioUltraAndroid/1.0", "Accept": "*/*"},
+            )
+            size = 0
+            with opener(request, timeout=45) as response, open(output_path, "wb") as fp:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > max_bytes:
+                        raise ValueError("El archivo descargado supera el límite de 1 GB.")
+                    fp.write(chunk)
+            if size == 0:
+                raise ValueError("CurseForge devolvió un archivo vacío.")
+            if not zipfile.is_zipfile(output_path):
+                raise ValueError("El archivo descargado no es un JAR/ZIP válido.")
+            return output_path
+        except urllib.error.HTTPError as ex:
+            if os.path.exists(output_path):
+                os.remove(output_path)
+            if ex.code != 404:
+                raise
+            last_404 = ex
+            if direct_url and index == 1:
+                try:
+                    resolved_url = curseforge_download_url(mod_id, file_id, headers, opener)
+                    if resolved_url and resolved_url not in urls:
+                        urls.append(resolved_url)
+                except urllib.error.HTTPError as resolve_error:
+                    if resolve_error.code != 404:
+                        raise
+                if cdn_url and cdn_url not in urls:
+                    urls.append(cdn_url)
+    if last_404:
+        raise last_404
+    raise ValueError("CurseForge no devolvió un enlace de descarga para este archivo.")
+
+def plain_description(value):
+    text = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>", " ", str(value or ""))
+    text = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h[1-6])\s*>", "\n", text)
+    text = re.sub(r"<[^>]*>", " ", text)
+    text = unescape(text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
 
 def load_cf_vault():
     vp = os.path.join(BASE, "cf_keys_vault.json")
@@ -441,7 +578,12 @@ def run_app_ui(page: ft.Page):
     lang = SYS_LANG
     configured_paths = load_game_paths()
     GAME = configured_paths["bedrock"]
-    dl_pending, dl_recent = [], []
+    dl_pending = []
+    dl_recent = load_download_history(DOWNLOAD_HISTORY_FILE)
+
+    def persist_downloads():
+        save_download_history(DOWNLOAD_HISTORY_FILE, dl_recent, dl_pending)
+
     edition = {"value": "bedrock"}
     java_game_dir = {"value": configured_paths["java"]}
     download_directory = {"value": configured_paths["downloads"]}
@@ -739,14 +881,6 @@ def run_app_ui(page: ft.Page):
         if not candidates:
             expected = ".jar" if game_edition == "java" else ".mcpack/.mcaddon/.mcworld/.mctemplate"
             raise ValueError(f"CurseForge no ofrece un archivo compatible ({expected}).")
-        file_info = candidates[0]
-        file_name = os.path.basename(file_info["fileName"])
-        url = file_info.get("downloadUrl")
-        if not url:
-            file_id = str(file_info.get("id", ""))
-            if not file_id.isdigit() or len(file_id) < 5:
-                raise ValueError("CurseForge no proporcionó un enlace de descarga válido.")
-            url = f"{CF_CDN}/{file_id[:4]}/{int(file_id[4:])}/{urllib.parse.quote(file_name)}"
         try:
             os.makedirs(target_dir, exist_ok=True)
             probe_fd, probe_path = tempfile.mkstemp(prefix=".mcstudio_write_test_", dir=target_dir)
@@ -758,37 +892,42 @@ def run_app_ui(page: ft.Page):
             log_event(f"Sin permiso en {target_dir}; usando almacenamiento interno para la instalación: {ex}")
             target_dir = BASE
             os.makedirs(target_dir, exist_ok=True)
-        base_name = safe_pack_name(file_name)
-        out_file = os.path.join(target_dir, base_name)
-        stem, extension = os.path.splitext(base_name)
-        suffix = 2
-        while os.path.exists(out_file):
-            out_file = os.path.join(target_dir, f"{stem} ({suffix}){extension}")
-            suffix += 1
-        try:
-            response = urllib.request.urlopen(
-                urllib.request.Request(url, headers={"User-Agent": "MCStudioUltraAndroid/1.0"}),
-                timeout=45,
-            )
-            size = 0
-            with response, open(out_file, "wb") as fp:
-                while True:
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    if size > MAX_EXTRACTED_BYTES:
-                        raise ValueError("El archivo descargado supera el límite de 1 GB.")
-                    fp.write(chunk)
-            if size == 0:
-                raise ValueError("CurseForge devolvió un archivo vacío.")
-            if not zipfile.is_zipfile(out_file):
-                raise ValueError("El archivo descargado no es un JAR/ZIP válido.")
-            return out_file
-        except Exception:
-            if os.path.exists(out_file):
-                os.remove(out_file)
-            raise
+        last_error = None
+        for file_info in candidates:
+            file_name = os.path.basename(file_info["fileName"])
+            stem, extension = os.path.splitext(file_name)
+            base_name = f"{safe_pack_name(stem)}{extension.lower()}"
+            out_file = os.path.join(target_dir, base_name)
+            suffix = 2
+            while os.path.exists(out_file):
+                out_file = os.path.join(target_dir, f"{safe_pack_name(stem)} ({suffix}){extension.lower()}")
+                suffix += 1
+            try:
+                return download_curseforge_payload(
+                    mod_item["id"],
+                    file_info,
+                    out_file,
+                    cf_headers(),
+                    MAX_EXTRACTED_BYTES,
+                )
+            except urllib.error.HTTPError as ex:
+                if os.path.exists(out_file):
+                    os.remove(out_file)
+                if ex.code != 404:
+                    raise
+                last_error = ex
+            except ValueError as ex:
+                if os.path.exists(out_file):
+                    os.remove(out_file)
+                last_error = ex
+        if isinstance(last_error, urllib.error.HTTPError):
+            raise ValueError(
+                f"CurseForge devolvió 404 para los {len(candidates)} archivos compatibles. "
+                "Prueba más tarde o revisa que el proyecto siga disponible."
+            ) from last_error
+        if last_error:
+            raise last_error
+        raise ValueError("No se pudo encontrar un archivo descargable en CurseForge.")
 
     async def download_worker(job_id, mod_item, game_edition, open_in_mc, install_mod):
         out_file = ""
@@ -833,6 +972,7 @@ def run_app_ui(page: ft.Page):
             notify(f"❌ {str(ex)[:80]}", "#ef4444")
         finally:
             dl_pending[:] = [job for job in dl_pending if job["id"] != job_id]
+            persist_downloads()
             refresh_dl_tab()
 
     def install_local_bedrock_file(file_path):
@@ -847,6 +987,7 @@ def run_app_ui(page: ft.Page):
                 "status": f"✅ Instalado ({count} {kind})",
                 "edition": "bedrock",
             })
+            persist_downloads()
             refresh_my_mods()
             refresh_dl_tab()
             notify(f"✅ {kind.capitalize()} instalado ({count}).", "#10b981")
@@ -864,6 +1005,7 @@ def run_app_ui(page: ft.Page):
                 if entry.get("path") == file_path:
                     entry["status"] = "✅ Instalado en PojavLauncher (requiere loader/versión compatible)"
                     break
+            persist_downloads()
             refresh_my_mods()
             refresh_dl_tab()
             notify("✅ Mod Java instalado en PojavLauncher.", "#10b981")
@@ -924,10 +1066,195 @@ def run_app_ui(page: ft.Page):
             return
         job_id = f"{time.time_ns()}_{len(dl_pending)}"
         mode = ("Instalar Java" if install_mod else "Descargar Java") if game_edition == "java" else ("Minecraft" if open_in_mc else "Auto")
-        dl_pending.append({"id": job_id, "title": mod_item["title"], "mode": mode})
+        dl_pending.append({
+            "id": job_id,
+            "title": mod_item["title"],
+            "mode": mode,
+            "edition": game_edition,
+        })
+        persist_downloads()
         refresh_dl_tab()
         notify(f"⬇ Descargando {mod_item['title']}...", "#f97316")
         page.run_task(download_worker, job_id, mod_item, game_edition, open_in_mc, install_mod)
+
+    def open_mod_details(mod_item):
+        downloads_text = ft.Text(f"⬇ {mod_item.get('pop', 0):,}", color="#38bdf8", size=12)
+        likes_text = ft.Text(f"♥ {mod_item.get('likes', 0):,}", color="#fb7185", size=12)
+        summary_text = ft.Text(mod_item.get("desc") or "Cargando ficha del proyecto…", color="#cbd5e1", size=12)
+        metadata_text = ft.Text("", color="#94a3b8", size=11)
+        description_text = ft.Text("", color="#cbd5e1", size=12, selectable=True)
+        category_text = ft.Text("", color="#94a3b8", size=11)
+        gallery = ft.Column(spacing=6, visible=False)
+        screenshot_image = ft.Image(
+            src=mod_item.get("logo") or "https://placehold.co/640x360/11111a/94a3b8?text=CurseForge",
+            width=280,
+            height=180,
+            fit=ft.BoxFit.CONTAIN,
+            border_radius=12,
+            animate_opacity=ft.Animation(260, ft.AnimationCurve.EASE_OUT),
+        )
+        screenshot_counter = ft.Text("", color="#94a3b8", size=11)
+        screenshot_state = {"urls": [], "index": 0}
+
+        def select_screenshot(direction):
+            urls = screenshot_state["urls"]
+            if not urls:
+                return
+            screenshot_state["index"] = (screenshot_state["index"] + direction) % len(urls)
+            screenshot_image.opacity = 0.25
+            screenshot_image.src = urls[screenshot_state["index"]]
+            screenshot_counter.value = f"Imagen {screenshot_state['index'] + 1} de {len(urls)}"
+            page.update()
+            screenshot_image.opacity = 1
+            page.update()
+
+        gallery.controls.extend([
+            screenshot_image,
+            ft.Row([
+                ft.IconButton(ft.Icons.CHEVRON_LEFT, tooltip="Imagen anterior", on_click=lambda e: select_screenshot(-1)),
+                screenshot_counter,
+                ft.IconButton(ft.Icons.CHEVRON_RIGHT, tooltip="Siguiente imagen", on_click=lambda e: select_screenshot(1)),
+            ], alignment=ft.MainAxisAlignment.CENTER),
+        ])
+        logo_url = mod_item.get("logo")
+        hero = ft.Image(
+            src=logo_url,
+            width=76,
+            height=76,
+            fit=ft.BoxFit.COVER,
+            border_radius=14,
+            error_content=ft.Container(
+                width=76,
+                height=76,
+                bgcolor="#1e293b",
+                border_radius=14,
+                content=ft.Icon(ft.Icons.EXTENSION, color="#38bdf8", size=36),
+            ),
+        ) if logo_url else ft.Icon(ft.Icons.EXTENSION, color="#38bdf8", size=54)
+        details_column = ft.Column(
+            spacing=10,
+            scroll=ft.ScrollMode.ADAPTIVE,
+            controls=[
+                ft.Row([
+                    hero,
+                    ft.Column([
+                        ft.Text(mod_item["title"], size=17, weight=ft.FontWeight.BOLD, color="#ffffff"),
+                        ft.Text(f"{'Java' if mod_item.get('edition') == 'java' else 'Bedrock'} • CurseForge", size=11, color="#94a3b8"),
+                    ], expand=True, spacing=4),
+                ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.Row([downloads_text, likes_text], spacing=18),
+                summary_text,
+                gallery,
+                metadata_text,
+                category_text,
+                ft.Text("Descripción completa", size=13, weight=ft.FontWeight.BOLD, color="#38bdf8"),
+                description_text,
+            ],
+        )
+        detail_dialog = ft.AlertDialog(
+            modal=True,
+            bgcolor="#11111a",
+            title=ft.Text("🔎 Detalles del mod", color="#38bdf8", weight=ft.FontWeight.BOLD),
+            content=ft.Container(
+                width=320,
+                height=540,
+                content=details_column,
+                animate_opacity=ft.Animation(220, ft.AnimationCurve.EASE_OUT),
+            ),
+            actions=[
+                ft.TextButton(
+                    "Ver en CurseForge",
+                    on_click=lambda e: launch_url(
+                        mod_item.get("website_url") or "https://www.curseforge.com/minecraft",
+                        "No se pudo abrir la página de CurseForge.",
+                    ),
+                ),
+                ft.TextButton("Cerrar", on_click=lambda e: close_modal(detail_dialog)),
+                ft.FilledButton(
+                    "📥 Descargar / instalar",
+                    bgcolor="#10b981",
+                    color="#000000",
+                    on_click=lambda e: (
+                        close_modal(detail_dialog),
+                        start_download(
+                            mod_item,
+                            open_in_mc=False,
+                            install_mod=True,
+                        ),
+                    ),
+                ),
+            ],
+        )
+        show_modal(detail_dialog)
+
+        async def fetch_details():
+            try:
+                def request_details():
+                    request = urllib.request.Request(
+                        f"{CF_API}/mods/{mod_item['id']}",
+                        headers=cf_headers(),
+                    )
+                    with urllib.request.urlopen(request, timeout=20) as response:
+                        result = json.loads(response.read().decode("utf-8"))
+                    data = result.get("data") if isinstance(result, dict) else None
+                    if not isinstance(data, dict):
+                        raise ValueError("CurseForge no devolvió los detalles del proyecto.")
+                    return data
+
+                data = await asyncio.to_thread(request_details)
+                downloads = data.get("downloadCount", mod_item.get("pop", 0))
+                likes = data.get("thumbsUpCount", mod_item.get("likes", 0))
+                downloads_text.value = f"⬇ {downloads:,}" if isinstance(downloads, int) else "⬇ —"
+                likes_text.value = f"♥ {likes:,}" if isinstance(likes, int) else "♥ —"
+                summary_text.value = str(data.get("summary") or mod_item.get("desc") or "")
+                description_text.value = plain_description(data.get("description") or "") or "Sin descripción detallada."
+                latest_files = data.get("latestFiles") or []
+                latest = latest_files[0] if latest_files and isinstance(latest_files[0], dict) else {}
+                versions = latest.get("gameVersions") or []
+                metadata = []
+                if data.get("dateModified"):
+                    metadata.append(f"Actualizado: {str(data['dateModified'])[:10]}")
+                if versions:
+                    metadata.append(f"Versiones: {', '.join(str(version) for version in versions[:8])}")
+                if latest.get("fileName"):
+                    metadata.append(f"Archivo reciente: {latest['fileName']}")
+                metadata_text.value = " • ".join(metadata)
+                categories = [
+                    str(category.get("name"))
+                    for category in (data.get("categories") or [])
+                    if isinstance(category, dict) and category.get("name")
+                ]
+                authors = [
+                    str(author.get("name"))
+                    for author in (data.get("authors") or [])
+                    if isinstance(author, dict) and author.get("name")
+                ]
+                category_text.value = " • ".join(
+                    part for part in [
+                        f"Categorías: {', '.join(categories[:6])}" if categories else "",
+                        f"Autores: {', '.join(authors[:4])}" if authors else "",
+                    ] if part
+                )
+                screenshots = [
+                    screenshot.get("url")
+                    for screenshot in (data.get("screenshots") or [])
+                    if isinstance(screenshot, dict)
+                    and isinstance(screenshot.get("url"), str)
+                    and screenshot["url"].startswith(("https://", "http://"))
+                ]
+                if screenshots:
+                    screenshot_state["urls"] = screenshots
+                    screenshot_state["index"] = 0
+                    screenshot_image.src = screenshots[0]
+                    screenshot_counter.value = f"Imagen 1 de {len(screenshots)}"
+                    gallery.visible = True
+                page.update()
+            except Exception as ex:
+                log_event(f"Error cargando detalles CurseForge para {mod_item.get('title')}: {ex}", is_err=True)
+                description_text.value = "No se pudo cargar la ficha completa. Puedes seguir viendo el resumen y las estadísticas de búsqueda."
+                page.update()
+
+        page.run_task(fetch_details)
 
     def search_cf(_=None):
         if not get_cf_key():
@@ -966,34 +1293,51 @@ def run_app_ui(page: ft.Page):
                     return
                 cards = []
                 for m in mods:
-                    logo = (m.get("logo") or {}).get("thumbnailUrl") or ""
+                    logo_data = m.get("logo")
+                    logo = logo_data.get("thumbnailUrl") if isinstance(logo_data, dict) else ""
+                    links = m.get("links")
                     downloads = m.get("downloadCount", 0)
                     if not isinstance(downloads, int):
                         downloads = 0
+                    likes = m.get("thumbsUpCount", 0)
+                    if not isinstance(likes, int):
+                        likes = 0
                     item = {
                         "id": m["id"],
                         "title": str(m.get("name") or "Mod"),
                         "desc": str(m.get("summary") or ""),
                         "pop": downloads,
+                        "likes": likes,
+                        "logo": logo,
+                        "slug": str(m.get("slug") or ""),
+                        "website_url": str(links.get("websiteUrl") or "") if isinstance(links, dict) else "",
                         "edition": game_edition,
                     }
-                    cards.append(ft.Container(
+                    card = ft.Container(
                         bgcolor="#0f0f17", border=ft.Border.all(1, "#1e1e2e"), border_radius=16, padding=12,
+                        animate_opacity=ft.Animation(260, ft.AnimationCurve.EASE_OUT),
+                        animate_size=ft.Animation(260, ft.AnimationCurve.EASE_OUT),
                         content=ft.Column([
                             ft.Row([
                                 ft.Image(src=logo, width=54, height=54, border_radius=10) if logo else ft.Icon(ft.Icons.EXTENSION, color="#f97316", size=44),
                                 ft.Column([
                                     ft.Text(item["title"], size=15, weight=ft.FontWeight.BOLD, color="#ffffff"),
-                                    ft.Text(f"{'Java' if game_edition == 'java' else 'Bedrock'} • ★ {item['pop']:,}", size=11, color="#34d399")
+                                    ft.Text(f"{'Java' if game_edition == 'java' else 'Bedrock'} • ⬇ {item['pop']:,} • ♥ {item['likes']:,}", size=11, color="#34d399")
                                 ], expand=True)
                             ]),
                             ft.Text(item["desc"][:110], size=12, color="#94a3b8"),
+                            ft.OutlinedButton(
+                                "🔎 Ver detalles, imágenes y estadísticas",
+                                expand=True,
+                                on_click=lambda e, it=item: open_mod_details(it),
+                            ),
                             ft.Row([
                                 ft.FilledButton("⚡ Instalar Java" if game_edition == "java" else tr("auto_inst"), bgcolor="#10b981", color="#000000", expand=True, on_click=lambda e, it=item: start_download(it, False, True)),
                                 ft.FilledButton("📥 Descargar .jar" if game_edition == "java" else tr("open_mc"), bgcolor="#3b82f6", color="#ffffff", expand=True, on_click=lambda e, it=item, java=(game_edition == "java"): start_download(it, not java, not java))
                             ], spacing=8)
                         ], spacing=8)
-                    ))
+                    )
+                    cards.append(card)
                 if not cards:
                     cards.append(ft.Text("No se encontraron resultados para esta edición.", color="#94a3b8"))
                 store_list.controls.clear()

@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 
 
@@ -86,6 +87,110 @@ class InstallationTests(unittest.TestCase):
         backups = list(backup_dir.glob("options_*.txt"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(encoding="utf-8"), "gfx_viewdistance:10\nother:value\n")
+
+    def test_download_history_survives_restart_and_marks_interrupted_jobs(self):
+        history_path = self.root / "download_history.json"
+        recent = [{"title": "Saved mod", "path": "/downloads/saved.mcpack", "edition": "bedrock", "status": "✅ Instalado"}]
+        pending = [{"id": "job-1", "title": "Interrupted mod", "edition": "java"}]
+        self.assertTrue(app.save_download_history(str(history_path), recent, pending))
+
+        loaded = app.load_download_history(str(history_path))
+
+        self.assertEqual(loaded[1], recent[0])
+        self.assertEqual(loaded[0]["title"], "Interrupted mod")
+        self.assertIn("interrumpida", loaded[0]["status"])
+        self.assertEqual(loaded[0]["edition"], "java")
+
+    def test_retries_curseforge_download_after_stale_url_returns_404(self):
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("mod.txt", "valid mod archive")
+        archive_bytes = payload.getvalue()
+        requests = []
+
+        class FakeResponse:
+            def __init__(self, content):
+                self.content = content
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size=-1):
+                if size == -1:
+                    return self.content
+                content, self.content = self.content[:size], self.content[size:]
+                return content
+
+        def fake_open(request, timeout):
+            url = request.full_url
+            requests.append(url)
+            if url == "https://stale.example/mod.jar":
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            if url.endswith("/files/123456/download-url"):
+                return FakeResponse(json.dumps({"data": "https://fresh.example/mod.jar"}).encode())
+            if url == "https://fresh.example/mod.jar":
+                return FakeResponse(archive_bytes)
+            raise AssertionError(f"Unexpected URL requested: {url}")
+
+        output_path = self.root / "downloaded.jar"
+        result = app.download_curseforge_payload(
+            77,
+            {"id": 123456, "fileName": "mod.jar", "downloadUrl": "https://stale.example/mod.jar"},
+            str(output_path),
+            {"x-api-key": "test-key"},
+            1024 * 1024,
+            open_url=fake_open,
+        )
+
+        self.assertEqual(result, str(output_path))
+        self.assertTrue(zipfile.is_zipfile(output_path))
+        self.assertIn("https://fresh.example/mod.jar", requests)
+
+    def test_uses_curseforge_cdn_when_download_url_endpoint_is_not_found(self):
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("mod.txt", "valid mod archive")
+        archive_bytes = payload.getvalue()
+        cdn_url = "https://edge.forgecdn.net/files/1234/56/mod.jar"
+
+        class FakeResponse:
+            def __init__(self, content):
+                self.content = content
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size=-1):
+                if size == -1:
+                    return self.content
+                content, self.content = self.content[:size], self.content[size:]
+                return content
+
+        def fake_open(request, timeout):
+            url = request.full_url
+            if url.endswith("/files/123456/download-url"):
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            if url == cdn_url:
+                return FakeResponse(archive_bytes)
+            raise AssertionError(f"Unexpected URL requested: {url}")
+
+        output_path = self.root / "downloaded-from-cdn.jar"
+        app.download_curseforge_payload(
+            77,
+            {"id": 123456, "fileName": "mod.jar"},
+            str(output_path),
+            {"x-api-key": "test-key"},
+            1024 * 1024,
+            open_url=fake_open,
+        )
+
+        self.assertTrue(zipfile.is_zipfile(output_path))
+
+    def test_description_preview_strips_html_and_preserves_paragraphs(self):
+        self.assertEqual(
+            app.plain_description("<p>First &amp; best</p><script>hidden</script><p>Second</p>"),
+            "First & best\nSecond",
+        )
 
     def test_installs_nested_addon_packs_without_overwriting_existing_packs(self):
         addon_path = self.root / "test.mcaddon"
