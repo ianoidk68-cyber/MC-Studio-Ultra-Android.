@@ -1,4 +1,5 @@
 import atexit
+import asyncio
 import io
 import json
 import os
@@ -7,6 +8,8 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import socket
+from unittest.mock import AsyncMock, patch
 import zipfile
 
 
@@ -102,6 +105,126 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(loaded[0]["title"], "Interrupted mod")
         self.assertIn("interrumpida", loaded[0]["status"])
         self.assertEqual(loaded[0]["edition"], "java")
+
+    def test_download_retries_temporary_dns_failures_before_saving_valid_file(self):
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("mod.txt", "complete mod")
+        archive_bytes = payload.getvalue()
+        calls = []
+
+        class FakeResponse:
+            def __init__(self, content):
+                self.content = content
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size=-1):
+                if size == -1:
+                    return self.content
+                chunk, self.content = self.content[:size], self.content[size:]
+                return chunk
+
+        def flaky_open(request, timeout):
+            calls.append(request.full_url)
+            if len(calls) < 4:
+                raise urllib.error.URLError(socket.gaierror("No address associated with hostname"))
+            return FakeResponse(archive_bytes)
+
+        destination = self.root / "retried.jar"
+        result = app.download_curseforge_payload(
+            77,
+            {"id": 123456, "fileName": "retried.jar", "downloadUrl": "https://cdn.example/retried.jar"},
+            str(destination),
+            {},
+            1024 * 1024,
+            open_url=flaky_open,
+            sleep_fn=lambda _: None,
+        )
+
+        self.assertEqual(result, str(destination))
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(zipfile.is_zipfile(destination))
+        self.assertFalse(Path(str(destination) + ".part").exists())
+
+    def test_failed_network_download_leaves_no_partial_file(self):
+        destination = self.root / "partial.jar"
+
+        def offline(_request, timeout):
+            raise urllib.error.URLError(socket.gaierror("No address associated with hostname"))
+
+        with self.assertRaises(urllib.error.URLError):
+            app.download_curseforge_payload(
+                77,
+                {"id": 123456, "fileName": "partial.jar", "downloadUrl": "https://cdn.example/partial.jar"},
+                str(destination),
+                {},
+                1024 * 1024,
+                open_url=offline,
+                sleep_fn=lambda _: None,
+            )
+
+        self.assertFalse(destination.exists())
+        self.assertFalse(Path(str(destination) + ".part").exists())
+
+    def test_open_with_minecraft_uses_android_share_provider_without_public_storage(self):
+        import flet as ft
+        from types import SimpleNamespace
+
+        package = self.root / "sample.mcpack"
+        package.write_bytes(make_pack("Sample", "resources"))
+        app.DOWNLOAD_HISTORY_FILE = str(self.root / "history.json")
+        app.save_download_history(
+            app.DOWNLOAD_HISTORY_FILE,
+            [{"title": "Sample", "path": str(package), "status": "📥 Descargado", "edition": "bedrock"}],
+            [],
+        )
+
+        class Page:
+            def __init__(self):
+                self.services, self.controls, self.tasks = [], [], []
+                self.navigation_bar = None
+            def add(self, *controls):
+                self.controls.extend(controls)
+            def update(self):
+                pass
+            def show_dialog(self, _dialog):
+                pass
+            def run_task(self, fn, *args):
+                self.tasks.append((fn, args))
+
+        async def open_share_task(fn, args):
+            await fn(*args)
+
+        page = Page()
+        with patch.object(ft.Share, "share_files", new_callable=AsyncMock) as share_files:
+            app.run_app_ui(page)
+            page.navigation_bar.on_change(SimpleNamespace(control=SimpleNamespace(selected_index=2)))
+            controls = list(page.controls[0].content.controls)
+            download_view = page.controls[0].content
+
+            def walk(control):
+                yield control
+                for child in getattr(control, "controls", []) or []:
+                    yield from walk(child)
+                child = getattr(control, "content", None)
+                if child is not None and not isinstance(child, str):
+                    yield from walk(child)
+
+            open_button = next(
+                control for control in walk(download_view)
+                if isinstance(control, ft.FilledButton) and control.content == "🎮 Abrir MC"
+            )
+            open_button.on_click(None)
+            share_task, share_args = page.tasks[-1]
+            asyncio.run(open_share_task(share_task, share_args))
+
+        share_files.assert_awaited_once()
+        shared_file = share_files.await_args.args[0][0]
+        self.assertEqual(shared_file.path, str(package))
+        self.assertEqual(shared_file.mime_type, "application/zip")
+        self.assertEqual(share_files.await_args.kwargs["download_fallback_enabled"], False)
 
     def test_api_key_vault_recovers_when_active_key_was_removed(self):
         app.save_cf_vault({
@@ -257,14 +380,29 @@ class InstallationTests(unittest.TestCase):
         mods_dir = minecraft_dir / "mods"
         mods_dir.mkdir(parents=True)
         source = self.root / "example.jar"
-        source.write_bytes(b"mod contents")
+        source.write_bytes(make_pack("Example Java Mod", "resources"))
         installed = app.install_java_mod(str(source), str(minecraft_dir))
         self.assertEqual(app.install_java_mod(str(source), str(minecraft_dir)), installed)
 
-        source.write_bytes(b"replacement contents")
+        replacement = io.BytesIO()
+        with zipfile.ZipFile(replacement, "w") as archive:
+            archive.writestr("replacement.txt", "replacement contents")
+        source.write_bytes(replacement.getvalue())
         with self.assertRaises(FileExistsError):
             app.install_java_mod(str(source), str(minecraft_dir))
-        self.assertEqual(Path(installed).read_bytes(), b"mod contents")
+        self.assertEqual(Path(installed).read_bytes(), make_pack("Example Java Mod", "resources"))
+
+    def test_java_install_rejects_a_truncated_jar_and_leaves_no_staging_file(self):
+        minecraft_dir = self.root / ".minecraft"
+        minecraft_dir.mkdir()
+        source = self.root / "broken.jar"
+        source.write_bytes(b"PK\x03\x04incomplete")
+
+        with self.assertRaises(ValueError):
+            app.install_java_mod(str(source), str(minecraft_dir))
+
+        self.assertFalse((minecraft_dir / "mods" / "broken.jar").exists())
+        self.assertFalse((minecraft_dir / "mods").exists())
 
     def test_installs_mcworld_and_mctemplate_into_their_own_folders(self):
         world_path = self.root / "example.mcworld"

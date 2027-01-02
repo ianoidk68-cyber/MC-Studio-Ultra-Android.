@@ -114,6 +114,7 @@ def load_download_history(path):
                     "title": item["title"],
                     "path": "",
                     "edition": item.get("edition", "bedrock"),
+                    "mod_id": item.get("mod_id"),
                     "status": "⚠️ Descarga interrumpida al cerrar la app; vuelve a intentarlo.",
                 })
         return recent[:100]
@@ -150,18 +151,54 @@ def curseforge_cdn_url(file_id, file_name):
         return ""
     return f"{CF_CDN}/{file_id[:4]}/{file_id[4:]}/{urllib.parse.quote(file_name)}"
 
-def curseforge_download_url(mod_id, file_id, headers, open_url=None):
-    opener = open_url or urllib.request.urlopen
+def open_url_with_retry(request, timeout, opener=None, sleep_fn=None, attempts=4):
+    opener = opener or urllib.request.urlopen
+    sleep_fn = sleep_fn or time.sleep
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            return opener(request, timeout=timeout)
+        except urllib.error.HTTPError as ex:
+            if ex.code not in {408, 425, 429, 500, 502, 503, 504} or attempt == attempts - 1:
+                raise
+            last_error = ex
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as ex:
+            if attempt == attempts - 1:
+                raise urllib.error.URLError(
+                    "No se pudo resolver el servidor o mantener la conexión. "
+                    "Comprueba Internet/DNS e inténtalo de nuevo."
+                ) from ex
+            last_error = ex
+        sleep_fn(min(0.6 * (2 ** attempt), 3.0))
+    if last_error:
+        raise last_error
+    raise urllib.error.URLError("No fue posible conectar con CurseForge.")
+
+def verify_zip_archive(path):
+    if not zipfile.is_zipfile(path):
+        raise ValueError("El archivo descargado no es un JAR/ZIP válido.")
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            corrupt_entry = archive.testzip()
+    except (OSError, zipfile.BadZipFile, EOFError) as ex:
+        raise ValueError("El archivo descargado está incompleto o dañado; vuelve a intentarlo.") from ex
+    if corrupt_entry:
+        raise ValueError(f"El archivo descargado está dañado ({os.path.basename(corrupt_entry)}).")
+    return True
+
+def curseforge_download_url(mod_id, file_id, headers, open_url=None, sleep_fn=None):
     request = urllib.request.Request(
         f"{CF_API}/mods/{mod_id}/files/{file_id}/download-url",
         headers=headers,
     )
-    with opener(request, timeout=20) as response:
+    with open_url_with_retry(request, 20, open_url, sleep_fn) as response:
         payload = json.loads(response.read().decode("utf-8"))
     url = payload.get("data") if isinstance(payload, dict) else None
     return url if isinstance(url, str) and url.startswith(("https://", "http://")) else ""
 
-def download_curseforge_payload(mod_id, file_info, output_path, headers, max_bytes, open_url=None):
+def download_curseforge_payload(
+    mod_id, file_info, output_path, headers, max_bytes, open_url=None, sleep_fn=None
+):
     opener = open_url or urllib.request.urlopen
     file_id = str(file_info.get("id", ""))
     file_name = os.path.basename(file_info.get("fileName", ""))
@@ -169,7 +206,7 @@ def download_curseforge_payload(mod_id, file_info, output_path, headers, max_byt
     urls = [direct_url] if isinstance(direct_url, str) and direct_url.startswith(("https://", "http://")) else []
     if not urls:
         try:
-            resolved_url = curseforge_download_url(mod_id, file_id, headers, opener)
+            resolved_url = curseforge_download_url(mod_id, file_id, headers, opener, sleep_fn)
             if resolved_url:
                 urls.append(resolved_url)
         except urllib.error.HTTPError as ex:
@@ -179,6 +216,7 @@ def download_curseforge_payload(mod_id, file_info, output_path, headers, max_byt
     if not direct_url and cdn_url and cdn_url not in urls:
         urls.append(cdn_url)
     last_404 = None
+    partial_path = output_path + ".part"
     index = 0
     while index < len(urls):
         url = urls[index]
@@ -189,7 +227,7 @@ def download_curseforge_payload(mod_id, file_info, output_path, headers, max_byt
                 headers={"User-Agent": "MCStudioUltraAndroid/1.0", "Accept": "*/*"},
             )
             size = 0
-            with opener(request, timeout=45) as response, open(output_path, "wb") as fp:
+            with open_url_with_retry(request, 45, opener, sleep_fn) as response, open(partial_path, "wb") as fp:
                 while True:
                     chunk = response.read(1024 * 1024)
                     if not chunk:
@@ -200,18 +238,18 @@ def download_curseforge_payload(mod_id, file_info, output_path, headers, max_byt
                     fp.write(chunk)
             if size == 0:
                 raise ValueError("CurseForge devolvió un archivo vacío.")
-            if not zipfile.is_zipfile(output_path):
-                raise ValueError("El archivo descargado no es un JAR/ZIP válido.")
+            verify_zip_archive(partial_path)
+            os.replace(partial_path, output_path)
             return output_path
         except urllib.error.HTTPError as ex:
-            if os.path.exists(output_path):
-                os.remove(output_path)
+            if os.path.exists(partial_path):
+                os.remove(partial_path)
             if ex.code != 404:
                 raise
             last_404 = ex
             if direct_url and index == 1:
                 try:
-                    resolved_url = curseforge_download_url(mod_id, file_id, headers, opener)
+                    resolved_url = curseforge_download_url(mod_id, file_id, headers, opener, sleep_fn)
                     if resolved_url and resolved_url not in urls:
                         urls.append(resolved_url)
                 except urllib.error.HTTPError as resolve_error:
@@ -219,6 +257,10 @@ def download_curseforge_payload(mod_id, file_info, output_path, headers, max_byt
                         raise
                 if cdn_url and cdn_url not in urls:
                     urls.append(cdn_url)
+        except Exception:
+            if os.path.exists(partial_path):
+                os.remove(partial_path)
+            raise
     if last_404:
         raise last_404
     raise ValueError("CurseForge no devolvió un enlace de descarga para este archivo.")
@@ -454,6 +496,19 @@ def safe_pack_name(name):
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name)).strip(" .")
     return cleaned[:80] or "Minecraft_Pack"
 
+def atomic_copytree(source_dir, destination_dir):
+    parent_dir = os.path.dirname(destination_dir)
+    os.makedirs(parent_dir, exist_ok=True)
+    staging_parent = tempfile.mkdtemp(prefix=".mcstudio_stage_", dir=parent_dir)
+    staging_dir = os.path.join(staging_parent, "payload")
+    try:
+        shutil.copytree(source_dir, staging_dir)
+        if os.path.exists(destination_dir):
+            raise FileExistsError(f"El destino ya existe: {destination_dir}")
+        os.replace(staging_dir, destination_dir)
+    finally:
+        shutil.rmtree(staging_parent, ignore_errors=True)
+
 def install_pack_to_folders(archive_path, game_dir=None):
     if not zipfile.is_zipfile(archive_path):
         raise Exception("El archivo no es un .mcpack/.mcaddon válido.")
@@ -497,7 +552,7 @@ def install_pack_to_folders(archive_path, game_dir=None):
             while os.path.exists(dst_path):
                 dst_path = os.path.join(dst_base, f"{base_name} ({suffix})")
                 suffix += 1
-            shutil.copytree(source_dir, dst_path)
+            atomic_copytree(source_dir, dst_path)
             installed_paths.append(dst_path)
         return len(installed_paths)
     except Exception:
@@ -512,6 +567,7 @@ def install_java_mod(file_path, minecraft_dir):
         raise ValueError("Para Minecraft Java se requiere un mod .jar.")
     if not os.path.isdir(minecraft_dir):
         raise ValueError("No se encontró la carpeta .minecraft de PojavLauncher. Configúrala en Herramientas.")
+    verify_zip_archive(file_path)
     mods_dir = os.path.join(minecraft_dir, "mods")
     os.makedirs(mods_dir, exist_ok=True)
     file_name = os.path.basename(file_path)
@@ -520,7 +576,18 @@ def install_java_mod(file_path, minecraft_dir):
         if os.path.getsize(destination) == os.path.getsize(file_path) and filecmp.cmp(destination, file_path, shallow=False):
             return destination
         raise FileExistsError(f"Ya existe {file_name} en mods/. No se sobrescribió.")
-    shutil.copy2(file_path, destination)
+    fd, staging_path = tempfile.mkstemp(prefix=".mcstudio_mod_", suffix=".jar", dir=mods_dir)
+    os.close(fd)
+    try:
+        shutil.copy2(file_path, staging_path)
+        if os.path.getsize(staging_path) != os.path.getsize(file_path):
+            raise OSError("La copia del mod quedó incompleta.")
+        if os.path.exists(destination):
+            raise FileExistsError(f"Ya existe {file_name} en mods/. No se sobrescribió.")
+        os.replace(staging_path, destination)
+    finally:
+        if os.path.exists(staging_path):
+            os.remove(staging_path)
     return destination
 
 def install_world_archive(archive_path, game_dir, template=False):
@@ -547,7 +614,7 @@ def install_world_archive(archive_path, game_dir, template=False):
         while os.path.exists(installed_path):
             installed_path = os.path.join(target_dir, f"{name} ({suffix})")
             suffix += 1
-        shutil.copytree(source_dir, installed_path)
+        atomic_copytree(source_dir, installed_path)
         return 1, "plantilla" if template else "mundo"
     except Exception:
         if installed_path and os.path.exists(installed_path):
@@ -594,9 +661,12 @@ def run_app_ui(page: ft.Page):
     search_generation = {"value": 0}
     startup_search = {"complete": not bool(get_cf_key())}
     folder_picker = ft.FilePicker()
+    share_service = ft.Share()
     try:
-        if hasattr(page, "services") and folder_picker not in page.services:
-            page.services.append(folder_picker)
+        if hasattr(page, "services"):
+            for service in (folder_picker, share_service):
+                if service not in page.services:
+                    page.services.append(service)
     except Exception as ex:
         log_event(f"No se pudo registrar el selector de carpetas: {ex}", is_err=True)
 
@@ -842,7 +912,7 @@ def run_app_ui(page: ft.Page):
                     f"{CF_API}/mods/search?{params}",
                     headers={"User-Agent": "MCStudioUltraAndroid/1.0", "Accept": "application/json", "x-api-key": key},
                 )
-                with urllib.request.urlopen(request, timeout=20) as response:
+                with open_url_with_retry(request, 20) as response:
                     return response.status
 
             try:
@@ -957,19 +1027,30 @@ def run_app_ui(page: ft.Page):
             log_event(f"Archivo no encontrado: {file_path}", is_err=True)
             notify("Archivo no encontrado", "#ef4444")
             return
-        target_p = file_path
-        try:
-            os.makedirs(PUBLIC_STUDIO, exist_ok=True)
-            pub_copy = os.path.join(PUBLIC_STUDIO, os.path.basename(file_path))
-            shutil.copy2(file_path, pub_copy)
-            target_p = pub_copy
-        except Exception as ex:
-            log_event(f"No se pudo copiar a Download/MC_Studio_Ultra: {ex}", is_err=True)
-        launch_url(
-            f"file://{urllib.request.pathname2url(target_p)}",
-            f"Guardado en Download/MC_Studio_Ultra: {os.path.basename(target_p)}",
-        )
-        notify("🎮 Abriendo paquete con Minecraft...", "#38bdf8")
+        async def share_package():
+            try:
+                await share_service.share_files(
+                    [
+                        ft.ShareFile(
+                            path=os.path.abspath(file_path),
+                            name=os.path.basename(file_path),
+                            mime_type="application/zip",
+                        )
+                    ],
+                    title="Abrir paquete con Minecraft",
+                    text="Selecciona Minecraft para importar este paquete.",
+                    download_fallback_enabled=False,
+                    mail_to_fallback_enabled=False,
+                )
+                notify("Elige Minecraft en el menú de Android para importar el paquete.", "#38bdf8")
+            except Exception as ex:
+                log_event(f"No se pudo abrir el selector nativo para {file_path}: {ex}", is_err=True)
+                notify(
+                    f"No se pudo abrir el menú para Minecraft. El archivo sigue guardado en {file_path}",
+                    "#f59e0b",
+                )
+
+        page.run_task(share_package)
 
     # Escaner nativo de archivos .mcpack / .mcaddon en Download y carpeta interna (sin plugins externos)
     def open_file_scanner(_=None):
@@ -1058,13 +1139,11 @@ def run_app_ui(page: ft.Page):
     search_box = ft.TextField(hint_text=tr("search"), bgcolor="#12121c", border_color="#f97316", border_radius=14, expand=True)
 
     def download_mod_file(mod_item, game_edition, target_dir, private_fallback=False):
-        response = urllib.request.urlopen(
-            urllib.request.Request(
-                f"{CF_API}/mods/{mod_item['id']}/files?pageSize=50&index=0",
-                headers=cf_headers(),
-            ),
-            timeout=20,
+        request = urllib.request.Request(
+            f"{CF_API}/mods/{mod_item['id']}/files?pageSize=50&index=0",
+            headers=cf_headers(),
         )
+        response = open_url_with_retry(request, 20)
         with response:
             files = json.loads(response.read().decode("utf-8")).get("data", [])
         valid_extensions = (".jar",) if game_edition == "java" else (
@@ -1113,6 +1192,10 @@ def run_app_ui(page: ft.Page):
                 if ex.code != 404:
                     raise
                 last_error = ex
+            except urllib.error.URLError:
+                if os.path.exists(out_file):
+                    os.remove(out_file)
+                raise
             except ValueError as ex:
                 if os.path.exists(out_file):
                     os.remove(out_file)
@@ -1162,10 +1245,35 @@ def run_app_ui(page: ft.Page):
             if used_private_storage:
                 status += " • guardado en almacenamiento interno por falta de permiso en la carpeta elegida"
                 notify("Sin permiso en la carpeta elegida; instalado desde el almacenamiento interno de la app.", "#f59e0b")
-            dl_recent.insert(0, {"title": mod_item["title"], "path": out_file, "status": status, "edition": game_edition})
+            dl_recent.insert(0, {
+                "title": mod_item["title"],
+                "path": out_file,
+                "status": status,
+                "edition": game_edition,
+                "mod_id": mod_item.get("id"),
+            })
+        except urllib.error.URLError as ex:
+            message = (
+                "Sin conexión o DNS temporalmente disponible. Comprueba Internet y toca «Reintentar»."
+            )
+            log_event(f"Red/DNS al descargar {mod_item['title']}: {ex}")
+            dl_recent.insert(0, {
+                "title": mod_item["title"],
+                "path": "",
+                "status": f"⚠️ {message}",
+                "edition": game_edition,
+                "mod_id": mod_item.get("id"),
+            })
+            notify(message, "#f59e0b")
         except Exception as ex:
             log_event(f"Error descargando {mod_item['title']}: {ex}", is_err=True)
-            dl_recent.insert(0, {"title": mod_item["title"], "path": out_file if os.path.isfile(out_file) else "", "status": f"❌ Error: {str(ex)[:80]}", "edition": game_edition})
+            dl_recent.insert(0, {
+                "title": mod_item["title"],
+                "path": out_file if os.path.isfile(out_file) else "",
+                "status": f"❌ Error: {str(ex)[:80]}",
+                "edition": game_edition,
+                "mod_id": mod_item.get("id"),
+            })
             notify(f"❌ {str(ex)[:80]}", "#ef4444")
         finally:
             dl_pending[:] = [job for job in dl_pending if job["id"] != job_id]
@@ -1268,6 +1376,7 @@ def run_app_ui(page: ft.Page):
             "title": mod_item["title"],
             "mode": mode,
             "edition": game_edition,
+            "mod_id": mod_item.get("id"),
         })
         persist_downloads()
         refresh_dl_tab()
@@ -1391,7 +1500,7 @@ def run_app_ui(page: ft.Page):
                         f"{CF_API}/mods/{mod_item['id']}",
                         headers=cf_headers(),
                     )
-                    with urllib.request.urlopen(request, timeout=20) as response:
+                    with open_url_with_retry(request, 20) as response:
                         result = json.loads(response.read().decode("utf-8"))
                     data = result.get("data") if isinstance(result, dict) else None
                     if not isinstance(data, dict):
@@ -1484,7 +1593,7 @@ def run_app_ui(page: ft.Page):
             try:
                 def request_search():
                     request = urllib.request.Request(f"{CF_API}/mods/search?{params}", headers=cf_headers())
-                    with urllib.request.urlopen(request, timeout=20) as response:
+                    with open_url_with_retry(request, 20) as response:
                         return json.loads(response.read().decode("utf-8")).get("data", [])
                 mods = await asyncio.to_thread(request_search)
                 if generation != search_generation["value"]:
@@ -1704,6 +1813,22 @@ def run_app_ui(page: ft.Page):
                     ft.FilledButton("⚡ Auto", bgcolor="#10b981", color="#000000", on_click=_install_bedrock_recent),
                     ft.FilledButton("🎮 Abrir MC", bgcolor="#3b82f6", color="#ffffff", on_click=lambda e, p=fp: open_with_minecraft(p)),
                 ]
+            if it.get("mod_id") and (not fp or not os.path.isfile(fp)) and (
+                "Error" in it.get("status", "")
+                or "interrumpida" in it.get("status", "")
+                or it.get("status", "").startswith("⚠️")
+            ):
+                retry_item = {
+                    "id": it["mod_id"],
+                    "title": it["title"],
+                    "edition": it.get("edition", "bedrock"),
+                }
+                btns.append(
+                    ft.OutlinedButton(
+                        "↻ Reintentar descarga",
+                        on_click=lambda e, item=retry_item: start_download(item, install_mod=True),
+                    )
+                )
             dl_list.controls.append(ft.Container(bgcolor="#11111a", border_radius=12, padding=10, content=ft.Column([ft.Text(it["title"], size=13, weight=ft.FontWeight.BOLD, color="#ffffff"), ft.Text(it["status"], size=11, color="#34d399"), ft.Row(btns, spacing=8) if btns else ft.Container()], spacing=6)))
         page.update()
 
